@@ -339,6 +339,12 @@ void netif_ap_apply_tx_power(void)
     uint8_t lvl = s->wifi_pwr;
     if (lvl > SETT_WIFI_PWR_LOW) lvl = SETT_WIFI_PWR_HIGH;
 
+    /* 关掉 STA 省电打盹（驱动默认 MIN_MODEM：空闲休眠等 DTIM 才醒来，
+       局域网首包实测 2~5.5s 才有响应，控制页会「很卡」；关掉后首包
+       ~0.3s 与常驻一致。空闲功耗由 sleep_s 超时进深度睡眠兜底，
+       醒着期间的这点射频功耗是值得花的。 */
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
     esp_err_t err = esp_wifi_set_max_tx_power((int8_t)PWR_QDBM[lvl]);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "set_max_tx_power(%d) failed: %s", PWR_QDBM[lvl], esp_err_to_name(err));
