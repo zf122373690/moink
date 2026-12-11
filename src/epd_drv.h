@@ -1,6 +1,10 @@
 #ifndef EPD_DRV_H
 #define EPD_DRV_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -124,5 +128,9 @@ int epd_clear_cycles(int cycles);
 
 /* 发送面板深睡命令（0x07 0xA5）。用完可安全调用。 */
 void epd_panel_deep_sleep(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* EPD_DRV_H */

@@ -265,6 +265,7 @@ details summary{ cursor:pointer; font-weight:600; font-size:14px; color:var(--in
     <div id="modes">
       <button class="mode on" data-m="0"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>拍立得</button>
       <button class="mode" data-m="1"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>便签</button>
+      <button class="mode" id="boardBtn" data-board="1"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>看板</button>
     </div>
     <div id="steps"><span class="on">① 选图</span><i>→</i><span>② 裁剪调整</span><i>→</i><span>③ 上传</span></div>
 
@@ -412,6 +413,77 @@ details summary{ cursor:pointer; font-weight:600; font-size:14px; color:var(--in
     </div>
   </section>
 
+
+  <div id="tab-board" style="display:none">
+  <!-- ============ 看板（联网显示 + 离线日历，移植自 HanInk） ============ -->
+  <section class="card">
+    <h3 style="margin-top:0">看板</h3>
+    <div class="hint">选好内容点「保存并刷新」，屏幕立即按所选内容重绘。上游 WiFi 在「设备设置 → 联网」里配置；未配置或连不上时，看板模式会整屏显示配网引导。</div>
+
+    <div class="row">
+      <label>显示方向</label>
+      <select id="dmRot" style="flex:1">
+        <option value="0">横向</option>
+        <option value="1">纵向（逆时针转 90°）</option>
+        <option value="2">横向倒置（转 180°）</option>
+        <option value="3">纵向倒置（顺时针转 90°）</option>
+      </select>
+    </div>
+    <div class="row">
+      <label>模式</label>
+      <select id="dmSel" style="flex:1">
+        <option value="2">天气</option>
+        <option value="1">日期卡片</option>
+        <option value="3">月相黄历</option>
+        <option value="4">行情</option>
+      </select>
+    </div>
+    <div class="row" id="dmCityRow" style="display:none">
+      <label>城市名</label>
+      <input type="text" id="dmCity" maxlength="48" placeholder="中文或拼音">
+      <span class="hint" style="margin:0">天气与日期卡片都用它</span>
+    </div>
+    <div class="row" id="dmMkRow" style="display:none">
+      <label>行情代码</label>
+      <textarea id="dmMk" rows="9" style="flex:1;font-size:13px" placeholder="每行一条：代码 名称&#10;sh000001 上证指数&#10;sz399001 深证成指&#10;sh600519 贵州茅台&#10;hk00700 腾讯控股&#10;usAAPL 苹果&#10;whUSDCNY 美元/人民币"></textarea>
+    </div>
+    <div class="row">
+      <label>刷新间隔</label>
+      <select id="dmRefresh" style="flex:1">
+        <option value="0">默认（联网 1 小时 / 本地 1 天）</option>
+        <option value="15">每 15 分钟</option>
+        <option value="30">每 30 分钟</option>
+        <option value="60">每小时</option>
+        <option value="180">每 3 小时</option>
+        <option value="360">每 6 小时</option>
+        <option value="1440">每天</option>
+      </select>
+    </div>
+    <div class="row">
+      <button class="sec" id="btnDmSave" style="flex:1">保存并刷新</button>
+    </div>
+    <span class="savestate" id="dmmsg" style="margin-top:8px"></span>
+    <div class="hint">选了具体刷新间隔（15/30 分钟…）时，自动唤醒会跟随该间隔定时刷新；「按模式默认」则按设备页「自动唤醒」设置。按键唤醒或点此按钮总是立即刷新。手机随时传图仍可立即覆盖。</div>
+  </section>
+
+  <section class="card">
+    <h3 style="margin-top:0">离线日历</h3>
+    <div class="row">
+      <button class="sec danger" id="offCal" style="flex:1">离线日历（不联网）</button>
+    </div>
+    <span class="savestate" id="ocalmsg" style="margin-top:8px"></span>
+    <div class="hint">当月日历本地算法生成、每天刷新一次，不需要 WiFi。首次使用且设备时间未校准过时会先尝试联网校时，之后纯本地显示。</div>
+  </section>
+
+  <section class="card">
+    <h3 style="margin-top:0">回到传图</h3>
+    <div class="row">
+      <button class="sec" id="btnDmOff" style="flex:1">关闭看板（纯传图）</button>
+    </div>
+    <span class="savestate" id="offmsg" style="margin-top:8px"></span>
+    <div class="hint">关闭后不再自动刷新看板内容，回到「开热点等人传图 / 显示已存图片」的原有行为。</div>
+  </section>
+  </div><!-- /tab-board -->
 
   </div><!-- /tab-image -->
 
@@ -1640,7 +1712,11 @@ function setMode(m, silent){
   updateSteps();
 }
 document.querySelectorAll("#modes button").forEach(function(b){
-  b.addEventListener("click", function(){ setMode(+b.dataset.m); });
+  b.addEventListener("click", function(){
+    if (b.dataset.board){ showBoard(true); return; }   /* 看板选项卡 */
+    if (BOARD_ON) showBoard(false);                    /* 回到创作时退出看板 */
+    setMode(+b.dataset.m);
+  });
 });
 
 /* ---------- 裁剪（Cropper.js v1.6.2 内嵌：捏合缩放 / 自由旋转 / 90° 自动贴合） ---------- */
@@ -3123,6 +3199,87 @@ refreshDefMarks();
 initNetUI();
 refreshInfo();
 loadSettings();
+
+/* ---------- 看板（联网显示 / 离线日历，移植自 HanInk） ---------- */
+var BOARD_ON = false;
+function showBoard(on){
+  if (on === BOARD_ON) return;
+  BOARD_ON = on;
+  /* 创作区顶部（#modes 模式行）保持可见，只切换编辑区与看板面板 */
+  $("editorGrid").style.display = on ? "none" : "";
+  $("steps").style.display = on ? "none" : "";
+  if ($("galleryCard")) $("galleryCard").style.display = on ? "none" : "";  /* 轮播图库属创作区 */
+  $("tab-board").style.display = on ? "" : "none";
+  /* 高亮互斥：看板态只点亮「看板」，回到创作时按 MODE 恢复 */
+  document.querySelectorAll("#modes button").forEach(function(b){
+    b.classList.toggle("on", on ? !!b.dataset.board : (!b.dataset.board && +b.dataset.m === MODE));
+  });
+  if (on) loadDmode();
+}
+function dmParamOf(kv, key){
+  var re = new RegExp("(^|\\n)" + key + "=([^\\n]*)");
+  var m = kv.match(re);
+  return m ? m[2].replace(/\\n/g, "\n").replace(/\\\\/g, "\\") : "";
+}
+function syncDmRows(){
+  var m = +$("dmSel").value;
+  $("dmCityRow").style.display = (m === 2 || m === 1) ? "" : "none";
+  $("dmMkRow").style.display = (m === 4) ? "" : "none";
+}
+function loadDmode(){
+  fetch(api("/api/dmode")).then(function(r){ return r.json(); }).then(function(j){
+    var m = +j.mode;
+    /* 传图(5) / 离线日历(0) 不回填到下拉，下拉只放 4 种联网看板 */
+    if (m === 5 || m === 0) $("dmSel").value = "2"; else $("dmSel").value = String(m);
+    var kv = j.params || "";
+    $("dmCity").value = dmParamOf(kv, "weather_city");
+    $("dmMk").value = dmParamOf(kv, "market_codes");
+    $("dmRefresh").value = String(j.refresh || 0);
+    $("dmRot").value = String(j.rot || 0);
+    syncDmRows();
+  }).catch(function(){});
+}
+function dmodeBody(m){
+  var params = "";
+  if (m === "2" || m === "1") params = "weather_city=" + $("dmCity").value.trim();
+  if (m === "4") params = "market_codes=" + $("dmMk").value.replace(/\n/g, "\\n");
+  return "mode=" + m + "&rot=" + $("dmRot").value + "&refresh=" + $("dmRefresh").value +
+         "&params=" + encodeURIComponent(params) + "&show=1";
+}
+function postDmode(body){
+  return fetch(api("/api/dmode"), {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body
+  }).then(function(r){ if (!r.ok) throw 0; });
+}
+$("dmSel").addEventListener("change", syncDmRows);
+$("btnDmSave").addEventListener("click", function(){
+  saveState("dmmsg", "busy", "发送中…");
+  postDmode(dmodeBody($("dmSel").value))
+    .then(function(){ saveState("dmmsg", "ok", "✓ 已保存，屏幕刷新中…"); loadDmode(); })
+    .catch(function(){ saveState("dmmsg", "err", "✗ 发送失败，请重试"); });
+});
+/* 离线日历：不联网，本地算法每天刷新一次（联动自动唤醒为每天） */
+$("offCal").addEventListener("click", function(){
+  saveState("ocalmsg", "busy", "设为离线日历…");
+  Promise.all([
+    postDmode("mode=0&rot=" + $("dmRot").value + "&refresh=0&params=&show=1"),
+    fetch(api("/api/settings"), {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "wake_s=86400"
+    }).then(function(r){ if (!r.ok) throw 0; })
+  ]).then(function(){ saveState("ocalmsg", "ok", "✓ 已设为离线日历，屏幕刷新中…"); })
+    .catch(function(){ saveState("ocalmsg", "err", "✗ 设置失败，请重试"); });
+});
+/* 关闭看板：回到纯传图（mode=5），不触发渲染 */
+$("btnDmOff").addEventListener("click", function(){
+  saveState("offmsg", "busy", "关闭看板…");
+  postDmode("mode=5&rot=" + $("dmRot").value + "&refresh=0&params=&show=0")
+    .then(function(){ saveState("offmsg", "ok", "✓ 已回到纯传图模式"); })
+    .catch(function(){ saveState("offmsg", "err", "✗ 设置失败，请重试"); });
+});
 </script>
 </body>
 </html>

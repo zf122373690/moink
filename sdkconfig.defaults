@@ -18,8 +18,16 @@ CONFIG_LOG_DEFAULT_LEVEL=1
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 
 # ---- WiFi：SoftAP + 可选 STA（R1.3.6 联网）----
-# 缓冲池保持 IDF 默认 32（不要为了省内存去砍，APSTA 共存时更吃紧）
+# 动态 RX 缓冲从 IDF 默认 32 砍到 10（R1.3.6 修「联网取数永远失败」）：
+# 实测 STA 连上 AP 后驱动把 32 个动态 RX 缓冲全吃掉（32×1600 = 51 KB），
+# 堆从 post-net 的 74 KB 掉到 12.9 KB、最大连续块只剩 7.6 KB，
+# 结果 esp_http_client_init 报 "Allocation failed"、
+# mbedtls_ssl_setup 返回 -0x7F00（ERR_SSL_ALLOC_FAILED），天气/行情全线拉不回来。
+# 10 个动态（16 KB）+ 静态 10 个 = 20 个 RX 缓冲，
+# 已 ≥ lwIP TCP 窗口 5760 B（4×MSS），收包不会因为缓冲不足丢；
+# AP 传图吞吐靠 TCP 窗口限速，实测同样正常。
 CONFIG_ESP_WIFI_ENABLED=y
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=10
 
 # ---- 热点转发（NAPT）：让连本机热点的手机经 STA 上网 ----
 # IPV4_NAPT 依赖 IP_FORWARD，两者必须一起开；关掉任一则 esp_netif_napt_enable() 直接失败。

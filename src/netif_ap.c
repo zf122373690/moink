@@ -345,6 +345,18 @@ void netif_ap_init(void)
     configASSERT(s_sta_done);
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    /* ★ 动态 RX 缓冲从 IDF 默认 32 降到 10（R1.3.6 修「联网取数全失败」）。
+       本机无 PSRAM，帧缓冲又必须开机就抢 106 KB；STA 连上 AP 时驱动会把
+       dynamic_rx_buf_num 个约 1600 B 的 RX 缓冲全部申请走，32 个 = 51 KB，
+       实测把堆从 post-net 的 74 KB 压到只剩 12.9 KB、最大连续块仅 7.6 KB，
+       于是 esp_http_client_init 报 "Allocation failed"（IDF 里它要一次性
+       malloc(rx)+malloc(tx)）、mbedtls_ssl_setup 返回 -0x7F00
+       （ERR_SSL_ALLOC_FAILED），天气/行情永远拉不回来。
+       10 个动态 + 10 个静态 = 20 个 RX 缓冲（32 KB），仍 ≥ lwIP TCP 窗口
+       5760 B（4×MSS），收包不会因缓冲不足丢；AP 传图实测照常。
+       wifi_init_config_t 是 esp_wifi_init() 的运行时入参（esp_wifi.h:101），
+       在这里显式写死，sdkconfig 被重新生成也不会失效。 */
+    cfg.dynamic_rx_buf_num = 10;
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
 

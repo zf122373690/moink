@@ -177,14 +177,50 @@ void store_init(void)
        老固件只有 cnt 没有 alive 键：按「物理连续」生成 (1<<cnt)-1，与旧布局
        完全等价，升级零风险；两者不一致时以 alive 为准（它直接决定可读槽）。 */
     uint8_t c = 0, w = 0, av = 0;
-    int found = 0;
-    st_nvs_get_u8(KEY_COUNT, &c);
+    int found = 0, c_found = 0;
+    st_nvs_get_u8f(KEY_COUNT, &c, &c_found);
     st_nvs_get_u8(KEY_WIDX, &w);
     st_nvs_get_u8f(KEY_ALIVE, &av, &found);
     if (c > STORE_SLOT_MAX) { c = 0; st_nvs_set_u8(KEY_COUNT, c); }
     if (w >= STORE_SLOT_MAX) { w = 0; st_nvs_set_u8(KEY_WIDX, w); }
 
     uint8_t mask = (uint8_t)((s_slots >= 8) ? 0xFFu : ((1u << s_slots) - 1u));
+
+    /* ★ 2026-11-20 元数据自愈（整包线刷后「轮播图消失」的修复）：
+       factory.bin 从 0x0 连续写入时，0x9000 起的 NVS 分区被一并填 0xFF，
+       元数据（cnt/cur/alive）全丢，但 store 分区里的帧数据完好 —— 表现为
+       「Wi-Fi 配置和轮播图一起不见」。
+       判据：元数据说「一张都没有」（cnt==0 且 alive==0），分区里却扫得出带
+       魔数的槽 —— 两者矛盾即元数据丢失（而非真的没图）。反之「用户主动删空」
+       不会误触发：删除时 store_delete_slot 会把槽头魔数清 0（见该函数）。
+       扫描恒执行（最多 8 次 2 字节读，开销可忽略），结果同时用作探针日志。 */
+    uint8_t scanned = 0;
+    {
+        uint8_t hdr[2];
+        for (int i = 0; i < (int)s_slots; i++) {
+            if (esp_partition_read(s_part, (size_t)i * STORE_SLOT_SZ,
+                                   hdr, sizeof(hdr)) == ESP_OK &&
+                hdr[0] == STORE_MAGIC0 && hdr[1] == STORE_MAGIC1) {
+                scanned |= (uint8_t)(1u << i);
+            }
+        }
+    }
+    int sc = st_popcount8(scanned);
+    /* 探针日志（ERROR 级 = 本项目唯一可见的级别）：轮播异常先看这一行 */
+    ESP_LOGE(TAG, "[store] probe: slots=%d cnt=%u av=%u cnt_key=%d alive_key=%d "
+                  "flash_alive=0x%02X flash_cnt=%d",
+             (int)s_slots, (unsigned)c, (unsigned)av, c_found, found,
+             (unsigned)scanned, sc);
+
+    if (c == 0 && av == 0 && sc > 0) {
+        c     = (uint8_t)sc;
+        av    = scanned;
+        found = 1;                  /* 已有实况位图，跳过按 count 生成 */
+        st_nvs_set_u8s(KEY_COUNT, c, KEY_ALIVE, av, KEY_CUR, 0);
+        ESP_LOGE(TAG, "[store] NVS meta lost -> rebuilt from flash: "
+                      "count=%d alive=0x%02X", sc, (unsigned)av);
+    }
+
     if (!found) {
         av = (uint8_t)(((1u << c) - 1u) & mask);
         st_nvs_set_u8(KEY_ALIVE, av);
@@ -360,6 +396,14 @@ int store_delete_slot(int slot)
         xSemaphoreGive(s_lock);
         return STORE_DEL_EIO;
     }
+    /* ★ 2026-11-20：把该槽的帧头魔数清 0。删除原本是「flash 零擦写」，但槽里
+       残留的魔数会让 store_init 的元数据自愈扫描把「用户删掉的图」误判成
+       有效帧而复活。只写 2 字节（NOR flash 只允许 1→0，无需先擦除），
+       耗时可忽略，换来「已删除」在 flash 上可见。 */
+    const uint8_t zero_magic[2] = { 0, 0 };
+    esp_partition_write(s_part, (size_t)phys * STORE_SLOT_SZ,
+                        zero_magic, sizeof(zero_magic));
+
     s_alive = nav;
 
     xSemaphoreGive(s_lock);
@@ -496,11 +540,12 @@ int store_thumb_frame(int slot, uint8_t *out, uint32_t cap)
     return (int)(16u + tlen);
 }
 
-int store_load_slot(int slot, uint8_t *buf, uint32_t cap)
+int store_load_slot(int slot, uint8_t *hdr, uint8_t *buf, uint32_t cap)
 {
+    /* 载荷写进 buf[0] 起、帧头另存 hdr，cap 只需 >= 载荷长（见 store.h）。 */
     if (!s_part || !s_lock) return -1;
-    if (slot < 0) return -1;
-    if (cap < 16) return -1;
+    if (slot < 0 || buf == NULL || hdr == NULL) return -1;
+    if (cap == 0) return -1;
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(5000)) != pdTRUE) return -1;
 
@@ -510,25 +555,24 @@ int store_load_slot(int slot, uint8_t *buf, uint32_t cap)
         return -1;
     }
     uint32_t off = (uint32_t)phys * STORE_SLOT_SZ;
-    uint8_t hdr[16];
-    esp_err_t e = esp_partition_read(s_part, off, hdr, sizeof(hdr));
-    int total = -1;
+    uint8_t h[16];
+    esp_err_t e = esp_partition_read(s_part, off, h, sizeof(h));
+    int payload = -1;
 
-    if (e == ESP_OK && hdr[0] == STORE_MAGIC0 && hdr[1] == STORE_MAGIC1) {
-        uint32_t len = ((uint32_t)hdr[8] << 24) | ((uint32_t)hdr[9] << 16) |
-                       ((uint32_t)hdr[10] << 8) | hdr[11];
-        if (len && len <= STORE_FRAME_MAX && 16u + len <= cap) {
-            e = esp_partition_read(s_part, off + 16, buf + 16, len);
+    if (e == ESP_OK && h[0] == STORE_MAGIC0 && h[1] == STORE_MAGIC1) {
+        uint32_t len = ((uint32_t)h[8] << 24) | ((uint32_t)h[9] << 16) |
+                       ((uint32_t)h[10] << 8) | h[11];
+        if (len && len <= STORE_FRAME_MAX && len <= cap) {
+            e = esp_partition_read(s_part, off + 16, buf, len);
             if (e == ESP_OK) {
-                memcpy(buf, hdr, 16);
-                total = 16 + (int)len;
+                memcpy(hdr, h, 16);
+                payload = (int)len;
             }
         }
     }
 
     xSemaphoreGive(s_lock);
-    if (total < 0) ESP_LOGW(TAG, "slot %d empty or bad (magic/len)", slot);
-    return total;
+    return payload;
 }
 
 /* 读出槽 slot 的预存缩略帧（R1.3.2：网页离线预生成，存于帧后槽尾）。

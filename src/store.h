@@ -97,12 +97,17 @@ int store_save_frame(const uint8_t *hdr, uint32_t hdr_len,
                      const uint8_t *thumb, uint32_t tlen);
 
 /*
- * 读出逻辑槽 slot（0..count-1，内部换算物理槽）：填充 buf（前 16 字节为帧头，
- * 其后为载荷）。
- * 成功返回总字节数（>0）；空槽 / 魔数不符 / 载荷超上限返回 < 0。
- * cap 必须 >= 16 + 载荷长（768x552 帧时 >= 106000；调用方用 EPD_MAX_BUF_LEN）。
+ * 读出逻辑槽 slot（0..count-1，内部换算物理槽）：
+ *   - hdr（可为 NULL）收 16 字节帧头；
+ *   - buf 收 2bpp 载荷，**载荷从 buf[0] 起**（与上传路径同一布局，帧头不占
+ *     buf 空间，因此 cap 只需 >= 载荷长度）。
+ * 成功返回载荷字节数（>0）；空槽 / 魔数不符 / 载荷超上限 / cap 不足返回 < 0。
+ * ★ 2026-11-20 修正：原实现把「帧头 + 载荷」都塞进 buf（要求 cap >= 16+载荷），
+ *   而 frame_prealloc() 在堆紧张时只能拿到 105984 B（< 106000），于是所有槽
+ *   永远读失败 —— 表现为「网页点显示有提示、屏幕不刷新」。改成载荷从 buf[0]
+ *   起后，105984 B 的缓冲刚好够一帧。
  */
-int store_load_slot(int slot, uint8_t *buf, uint32_t cap);
+int store_load_slot(int slot, uint8_t *hdr, uint8_t *buf, uint32_t cap);
 
 /* 删除逻辑序号 slot（0..count-1）：只清 alive 位图中的一个 bit + count--/cur
    修正，一次 NVS commit，flash 零擦写、不搬移（R1.3.4）。

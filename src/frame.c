@@ -16,11 +16,18 @@
 static const char *TAG = "frame";
 
 static uint8_t *s_fb = NULL;
+/* 实际分配到的容量（EPD_MAX_BUF_LEN 或退让后的 epd_profile()->buf_len）。
+   移植看板后 DRAM 静态量增加，A0 面板（768x552=105984 B）上按 120000 B
+   去要会拿不到最大连续块而 abort，故所有边界检查一律用这个真实容量。 */
+static size_t s_fb_cap = 0;
 static SemaphoreHandle_t s_fb_mutex = NULL;
 static SemaphoreHandle_t s_frame_ready = NULL;
 
 /* 最近一次被接受的帧几何（768x552 或 A1 原生 800x600），显示时交给驱动。 */
 static uint16_t s_fw = EPD_A1_W, s_fh = EPD_A1_H;
+
+/* 看板借用锁标志（移植自 HanInk）。 */
+static bool s_fb_locked = false;
 
 /* CRC-16/CCITT-FALSE：poly 0x1021，init 0xFFFF，无反射、无终异或。 */
 static uint16_t crc16_update(uint16_t crc, const uint8_t *d, size_t n)
@@ -38,17 +45,37 @@ static uint16_t crc16_update(uint16_t crc, const uint8_t *d, size_t n)
 void frame_prealloc(void)
 {
     if (s_fb) return;
+
+    /* 先按历史上限要（800x600 用得上），拿不到就退到当前面板真实尺寸。
+       A0 面板 768x552 的 2bpp 帧是 105984 B，比 120000 少 14 KB ——
+       这点差值在移植看板后正好卡在最大连续块边缘，不能硬 abort。 */
+    size_t need = (size_t)epd_profile()->buf_len;
+
     s_fb = malloc(EPD_MAX_BUF_LEN);
-    if (!s_fb) {
-        /* 诊断（R1.3.5）：OOM 时把三个数字打全——总量够不够 / 有没有连续块 /
-           历史最低水位，一眼能分清「真不够」和「被切碎」。 */
-        ESP_LOGE(TAG, "OOM %d bytes: free=%u largest=%u min=%u",
-                 EPD_MAX_BUF_LEN,
-                 (unsigned)esp_get_free_heap_size(),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-                 (unsigned)esp_get_minimum_free_heap_size());
-        abort();
+    if (s_fb) {
+        s_fb_cap = EPD_MAX_BUF_LEN;
+        return;
     }
+
+    if (need > 0 && need < EPD_MAX_BUF_LEN) {
+        s_fb = malloc(need);
+        if (s_fb) {
+            s_fb_cap = need;
+            ESP_LOGW(TAG, "heap tight: frame buffer %u B (asked %d, largest=%u)",
+                     (unsigned)need, EPD_MAX_BUF_LEN,
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+            return;
+        }
+    }
+
+    /* 诊断（R1.3.5）：OOM 时把三个数字打全——总量够不够 / 有没有连续块 /
+       历史最低水位，一眼能分清「真不够」和「被切碎」。 */
+    ESP_LOGE(TAG, "OOM %d bytes (panel needs %u): free=%u largest=%u min=%u",
+             EPD_MAX_BUF_LEN, (unsigned)need,
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+             (unsigned)esp_get_minimum_free_heap_size());
+    abort();
 }
 
 void frame_init(void)
@@ -58,8 +85,8 @@ void frame_init(void)
     s_frame_ready = xSemaphoreCreateBinary();
     s_fw = epd_profile()->w;
     s_fh = epd_profile()->h;
-    ESP_LOGI(TAG, "frame buffer %d bytes ready (profile %ux%u)",
-             EPD_MAX_BUF_LEN, (unsigned)s_fw, (unsigned)s_fh);
+    ESP_LOGI(TAG, "frame buffer %u bytes ready (profile %ux%u)",
+             (unsigned)s_fb_cap, (unsigned)s_fw, (unsigned)s_fh);
 }
 
 void frame_wait(void)
@@ -93,7 +120,7 @@ esp_err_t frame_upload_handler(httpd_req_t *req)
     /* R1.1.0：先按最大合法载荷粗筛（A1 原生 800x600 = 120000），细筛在读头后
        按 hdr 里的宽高做——A1 允许 768x552 与 800x600 两种帧。 */
     if (req->content_len < (int)(FRAME_HDR_LEN + 1) ||
-        req->content_len > (int)(FRAME_HDR_LEN + EPD_MAX_BUF_LEN +
+        req->content_len > (int)(FRAME_HDR_LEN + s_fb_cap +
                                  16 + STORE_THUMB_JPEG_MAX)) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "size mismatch");
     }
@@ -302,23 +329,79 @@ esp_err_t frame_upload_handler(httpd_req_t *req)
    与传图 / 残影清理共用帧缓冲锁，显示后送面板深睡。 */
 int frame_display_slot(int slot)
 {
+    if (s_fb == NULL || s_fb_cap == 0 || s_fb_mutex == NULL) return -1;
     if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) return -1;
 
-    int n = store_load_slot(slot, s_fb, EPD_MAX_BUF_LEN);
-    if (n < 16) {
+    uint8_t hdr[16];
+    int len = store_load_slot(slot, hdr, s_fb, (uint32_t)s_fb_cap);
+    if (len <= 0) {
         xSemaphoreGive(s_fb_mutex);
         return -1;
     }
-    uint16_t w = (uint16_t)((s_fb[4] << 8) | s_fb[5]);
-    uint16_t h = (uint16_t)((s_fb[6] << 8) | s_fb[7]);
-    if (!epd_frame_geom_ok(w, h, (uint32_t)(n - 16))) {
+    uint16_t w = (uint16_t)((hdr[4] << 8) | hdr[5]);
+    uint16_t h = (uint16_t)((hdr[6] << 8) | hdr[7]);
+    if (!epd_frame_geom_ok(w, h, (uint32_t)len)) {
         xSemaphoreGive(s_fb_mutex);
         return -1;
     }
     s_fw = w;
     s_fh = h;
-    int r = epd_display_2bpp_wh(s_fb + 16, w, h);
+    int r = epd_display_2bpp_wh(s_fb, w, h);
     xSemaphoreGive(s_fb_mutex);
     if (r == 0) epd_panel_deep_sleep();
     return r;
+}
+
+/* ── 看板（移植自 HanInk）：借用常驻帧缓冲直接绘制并显示 ── */
+
+uint8_t *frame_acquire_sfb(void)
+{
+    if (!s_fb) return NULL;
+    if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) return NULL;
+    s_fb_locked = true;
+    return s_fb;
+}
+
+void frame_release_sfb(void)
+{
+    if (s_fb_locked) {
+        s_fb_locked = false;
+        xSemaphoreGive(s_fb_mutex);
+    }
+}
+
+int frame_commit_show(uint16_t w, uint16_t h)
+{
+    if (!s_fb) return -1;
+    int r = epd_display_2bpp_wh(s_fb, w, h);
+    if (s_fb_locked) {
+        s_fb_locked = false;
+        xSemaphoreGive(s_fb_mutex);
+    }
+    return r;
+}
+
+/* 字节内 4 个 2bit 组倒序（水平镜像的单字节形式）。 */
+static uint8_t mirror8(uint8_t v)
+{
+    return (uint8_t)(((v & 0x03) << 6) | ((v & 0x0C) << 2) |
+                     ((v & 0x30) >> 2) | ((v & 0xC0) >> 6));
+}
+
+/* 逻辑正向帧（行自上而下、水平正向）→ 180° 契约（行自下而上 + 行内镜像）。
+   原地旋转：行 y ↔ 行 H-1-y，行内字节 i ↔ 字节 RB-1-i 且各自组倒序。 */
+void frame_rotate_180(const uint8_t *buf, uint16_t w, uint16_t h)
+{
+    if (!buf || (w & 3)) return;
+    const size_t RB = (size_t)(w / 4);
+    for (uint16_t y = 0; y < h / 2; y++) {
+        uint8_t *a = (uint8_t *)buf + (size_t)y * RB;
+        uint8_t *b = (uint8_t *)buf + (size_t)(h - 1 - y) * RB;
+        for (size_t i = 0; i < RB; i++) {
+            uint8_t ta = mirror8(a[i]);
+            uint8_t tb = mirror8(b[RB - 1 - i]);
+            a[i] = tb;
+            b[RB - 1 - i] = ta;
+        }
+    }
 }

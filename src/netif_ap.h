@@ -1,6 +1,10 @@
 #ifndef MOINK_NETIF_AP_H
 #define MOINK_NETIF_AP_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stdbool.h>
 #include "esp_err.h"
 #include "settings.h"   /* SETT_SSID_MAX（扫描结果的 SSID 缓冲） */
@@ -90,5 +94,9 @@ typedef struct {
  * ★ 扫描期间射频要逐信道跳，热点内客户端可能卡顿 1~2 s（已连的 STA 也可能瞬断，
  *   由 sta_task 自动重连）。因此只在用户手动点「扫描」时调用，不做定时扫描。 */
 int netif_sta_scan(netif_scan_t *out, int max);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MOINK_NETIF_AP_H */

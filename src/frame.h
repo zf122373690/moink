@@ -1,6 +1,10 @@
 #ifndef MOINK_FRAME_H
 #define MOINK_FRAME_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include "esp_http_server.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -56,5 +60,19 @@ esp_err_t frame_upload_handler(httpd_req_t *req);
 /* R1.3.0 轮播：读 store 槽 slot（头+载荷）-> 校验几何 -> 整屏显示。
    与传图/残影清理共用帧缓冲锁。成功返回 0，空/坏槽或几何不符返回非 0。 */
 int frame_display_slot(int slot);
+
+/* ── 看板（移植自 HanInk）：借用常驻帧缓冲直接绘制并显示 ── */
+/* 取锁借用常驻帧缓冲（5s 超时），成功后返回 s_fb；用完调 frame_release_sfb 释放。 */
+uint8_t *frame_acquire_sfb(void);
+/* 释放 frame_acquire_sfb 取得的锁。 */
+void     frame_release_sfb(void);
+/* 原地 180° 旋转（行互换 + 行内 4 个 2bit 组倒序）。 */
+void     frame_rotate_180(const uint8_t *buf, uint16_t w, uint16_t h);
+/* 用传入的 w,h 直接整屏刷新（不触发深睡，深睡由调用方负责）。成功返回 0。 */
+int      frame_commit_show(uint16_t w, uint16_t h);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MOINK_FRAME_H */

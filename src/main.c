@@ -54,6 +54,8 @@
 #include "power.h"
 #include "ota_web.h"
 #include "store.h"
+#include "dm_schedule.h"   /* 看板（联网显示 / 离线日历，移植自 HanInk） */
+#include "device_modes.h"  /* dmIsOnline()：判断模式是否依赖联网 */
 
 #include "index_html.h"     /* 由 tools/make_index_header.py 固化，改页必重跑 */
 
@@ -116,13 +118,18 @@ static const char *wake_src_name(wake_src_t s)
    队列元素从纯 enum 改为「事件 + 槽号」结构体。 */
 typedef enum {
     UI_EV_CAROUSEL_NEXT = 0,     /* 切到下一张轮播 */
+    UI_EV_CAROUSEL_PREV,         /* 切到上一张轮播（2026-11-20：双键 IO0/IO9） */
     UI_EV_CAROUSEL_SHOW,         /* 切到指定一张（页面预览窗口「显示到屏幕」） */
+    UI_EV_DM_SHOW,               /* 看板（联网/日历）渲染显示（移植自 HanInk） */
 } ui_event_t;
 
 typedef struct {
     ui_event_t ev;
     int        slot;             /* 仅 UI_EV_CAROUSEL_SHOW 使用 */
 } ui_msg_t;
+
+/* 看板调度的唤醒性质：true = 按键/上电等主动唤醒；false = 定时自动唤醒。 */
+static bool s_dm_user_wake = false;
 
 static QueueHandle_t s_ui_q = NULL;
 
@@ -219,10 +226,15 @@ static esp_err_t page_handler(httpd_req_t *req)
     if (ota_web_has_page()) return ota_web_stream_page(req);
 
     /* 页面随固件一起更新，浏览器缓存会让人误判「没生效」——必须禁缓存。
-       热更页那条路径在 ota_web_stream_page() 里同样设了 no-store。 */
+       热更页那条路径在 ota_web_stream_page() 里同样设了 no-store。
+
+       ★ 内嵌页以 gzip 存储（179 KB -> 60 KB，省 123 KB 固件体积，为 8 槽轮播
+       留出 app 槽空间），因此必须带 Content-Encoding: gzip —— 浏览器/WebView
+       会自动解压。热更页（web 分区里存的是原始 HTML）那条路径不带该头。 */
     httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, (const char *)index_html, index_html_len);
+    return httpd_resp_send(req, (const char *)index_html_gz, index_html_gz_len);
 }
 
 /* ---------------- /api/info ---------------- */
@@ -403,6 +415,79 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
         }
         esp_timer_start_once(s_ap_timer, 300 * 1000);
     }
+    return err;
+}
+
+/* json_esc 的定义在下方 /api/net 段，这里先声明（dmode_get_handler 要用） */
+static void json_esc(const char *in, char *out, size_t n);
+
+/* ---------------- /api/dmode（看板：模式 / 方向 / 参数 / 刷新间隔） ----------------
+ * 移植自 HanInk。GET 返回当前看板配置；POST 保存，show=1 时异步立即渲染一次。
+ * 保存刷新间隔（1..1440 分钟）会联动设置自动唤醒间隔，让「每 15 分钟刷新」
+ * 真正按时生效；0 = 按模式默认，沿用设备页原有的自动唤醒设置。
+ */
+
+static esp_err_t dmode_get_handler(httpd_req_t *req)
+{
+    power_activity();
+    const moink_settings_t *s = settings_get();
+    char esc[SETT_DM_PARAMS_MAX * 2 + 8];
+    json_esc(s->dm_params, esc, sizeof esc);
+    char buf[SETT_DM_PARAMS_MAX * 2 + 128];
+    snprintf(buf, sizeof buf,
+             "{\"mode\":%u,\"rot\":%u,\"params\":\"%s\",\"refresh\":%lu,\"online\":%s}",
+             (unsigned)s->dm_mode, (unsigned)s->dm_rot, esc,
+             (unsigned long)s->dm_refresh,
+             dmIsOnline(s->dm_mode) ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, strlen(buf));
+}
+
+/* 看板渲染统一走本任务，而不是直接在调用方的任务里跑：
+   ① 栈——dm_schedule_show 的渲染 + HTTPS 抓取（mbedtls 握手 + 16KB RX
+     缓冲）需要远超 4KB 的栈。display_task 只有 4096，直接在里面跑
+     会栈溢出（唤醒路径偶发「屏幕不更新」的根因）；本任务给 12KB。
+   ② 延迟 3s 再渲染：控制页常把 WiFi 与看板设置一起保存（apply=1 会
+     断开重连），若立即渲染，在线抓取会在断网瞬间失败、屏幕降级成
+     日历，用户会以为没生效。
+   arg 非 NULL = 用户主动（页面保存/按键唤醒），传给调度跳过节流；
+   arg = NULL  = 定时自动唤醒，节流逻辑照常生效。 */
+static void dm_show_task(void *arg)
+{
+    const bool user_wake = (arg != NULL);
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    dm_schedule_show(user_wake);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t dmode_post_handler(httpd_req_t *req)
+{
+    power_activity();
+    char body[1024];
+    if (read_body(req, body, sizeof(body)) <= 0)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty");
+
+    char v[SETT_DM_PARAMS_MAX];
+    if (kv_get(body, "mode", v, sizeof(v))) settings_set_dm_mode((uint8_t)atoi(v));
+    if (kv_get(body, "rot", v, sizeof(v))) settings_set_dm_rot((uint8_t)atoi(v));
+    if (kv_get(body, "params", v, sizeof(v))) settings_set_dm_params(v);
+    if (kv_get(body, "refresh", v, sizeof(v))) {
+        uint32_t minutes = (uint32_t)atoi(v);
+        settings_set_dm_refresh(minutes);
+        /* 自动唤醒跟随刷新间隔：选了具体间隔就按它定时醒来刷新，
+           「按模式默认（0）」保持设备页原有自动唤醒设置。上限与设备页一致
+           （1 天 = 1440 分钟），更长间隔交给节流本身控制。 */
+        if (minutes > 0 && minutes <= 1440)
+            settings_set_wake(minutes * 60u);
+    }
+
+    httpd_resp_set_type(req, "text/plain");
+    esp_err_t err = httpd_resp_sendstr(req, "OK");
+
+    bool show = false;
+    char s8[8];
+    if (kv_get(body, "show", s8, sizeof(s8))) show = atoi(s8) == 1;
+    if (show) xTaskCreate(dm_show_task, "dm_show", 12288, (void *)1, 4, NULL);
     return err;
 }
 
@@ -914,6 +999,8 @@ static httpd_handle_t start_server(void)
         { .uri = "/api/info",       .method = HTTP_GET,    .handler = info_handler,         .user_ctx = NULL },
         { .uri = "/api/settings",   .method = HTTP_GET,    .handler = settings_get_handler, .user_ctx = NULL },
         { .uri = "/api/settings",   .method = HTTP_POST,   .handler = settings_post_handler,.user_ctx = NULL },
+        { .uri = "/api/dmode",      .method = HTTP_GET,    .handler = dmode_get_handler,    .user_ctx = NULL },
+        { .uri = "/api/dmode",      .method = HTTP_POST,   .handler = dmode_post_handler,   .user_ctx = NULL },
         { .uri = "/api/net",        .method = HTTP_GET,    .handler = net_get_handler,      .user_ctx = NULL },
         { .uri = "/api/net",        .method = HTTP_POST,   .handler = net_post_handler,     .user_ctx = NULL },
         { .uri = "/api/scan",       .method = HTTP_GET,    .handler = scan_get_handler,     .user_ctx = NULL },
@@ -1019,6 +1106,16 @@ static void carousel_next(void)
     carousel_show((cur + 1) % count);
 }
 
+/* 切到上一张（2026-11-20 双键加入）。count<=0 时无动作；
+   cur-1 可能为负，先加 count 再取模，C 的 % 对负数是负结果。 */
+static void carousel_prev(void)
+{
+    int count = 0, cur = 0;
+    store_meta_get(&count, &cur);
+    if (count <= 0) return;
+    carousel_show((cur - 1 + count) % count);
+}
+
 /* R1.3.2 显示任务：固件里唯一执行「UI 触发刷屏」的任务（按键动作经队列进到这里）。
    上传帧的刷屏仍走 frame_task，两者由帧缓冲互斥量串行。 */
 static void display_task(void *arg)
@@ -1036,8 +1133,19 @@ static void display_task(void *arg)
         case UI_EV_CAROUSEL_NEXT:
             carousel_next();
             break;
+        case UI_EV_CAROUSEL_PREV:
+            carousel_prev();
+            break;
         case UI_EV_CAROUSEL_SHOW:
             carousel_show(m.slot);
+            break;
+        case UI_EV_DM_SHOW:
+            /* 不能在 display_task（4096 栈）里直接跑：HTTPS 抓取 + 渲染
+               需要的栈远超 4KB，直接跑会偶发栈溢出（唤醒后屏幕不更新）。
+               改为起 12KB 的 dm_show_task；user_wake 语义经 arg 传递，
+               定时唤醒（false）时节流照常生效。 */
+            xTaskCreate(dm_show_task, "dm_show", 12288,
+                        s_dm_user_wake ? (void *)1 : NULL, 4, NULL);
             break;
         default:
             break;
@@ -1046,105 +1154,84 @@ static void display_task(void *arg)
     }
 }
 
-/* ---------------- 按键识别（R1.3.2 重写） ----------------
+/* ---------------- 双键识别（2026-11-20 整合板 V2） ----------------
    只做识别，不做任何刷屏动作；与刷屏解耦后采样不会被整屏刷新阻塞。
 
-   动作定义：
-     单击  按下-松开，BTN_DOUBLE_MS 内没有第二击 → 只唤醒（重置空闲计时），不刷图
-     双击  两次按下间隔 ≤ BTN_DOUBLE_MS        → 投 UI_EV_CAROUSEL_NEXT（切图）
-     长按  持续 HOLD_RESET_S 秒                 → 恢复出厂并重启
+   动作定义（两键一致，单击即切图，不再需要双击）：
+     单击  SW2(GPIO0) → UI_EV_CAROUSEL_PREV（上一张）
+           SW1(GPIO9) → UI_EV_CAROUSEL_NEXT（下一张）
+     长按  任一键持续 HOLD_RESET_S 秒 → 恢复出厂并重启
 
-   唤醒语义：被按键唤醒时，那一击已经被「唤醒」这件事消耗掉。
-     · 任务启动瞬间键已松开 —— 第一击完整发生在启动期，
-       此后 BTN_WAKE_ARM_MS 内的第一次单击视为「第二击」，直接切图；
-     · 任务启动瞬间键仍按住 —— 按着的这一下就是第一击本身，松手只算单击。
-   注：深睡唤醒到本任务启动之间约 0.3 s 内按键无法采样，若两击都落在该窗口，
-       只能识别为单击 —— 属启动时序的物理限制。 */
+   深睡唤醒：只有 SW2(GPIO0) 能唤醒 —— esp_sleep 的 GPIO 唤醒只支持 RTC 域
+     GPIO0~5；SW1 的 GPIO9 在数字电源域、深睡时掉电，硬件上无法作唤醒源。
+     唤醒那一击发生在 app_main 重启之前，本任务启动时通常已松手，因此不再为
+     「唤醒」补认切图 —— 按一下即醒，想换图再按一下。 */
 static void button_task(void *arg)
 {
     (void)arg;
-    const gpio_num_t btn = (gpio_num_t)settings_pins()->v[PIN_IDX_WAKE];
 
-    enum { ST_IDLE = 0, ST_DOWN, ST_WAIT_SECOND };
-    int st = ST_IDLE;
+    const gpio_num_t pins[2]   = { (gpio_num_t)BTN_PREV_GPIO, (gpio_num_t)BTN_NEXT_GPIO };
+    const ui_event_t events[2] = { UI_EV_CAROUSEL_PREV, UI_EV_CAROUSEL_NEXT };
+    const char      *names[2]  = { "prev(IO0)", "next(IO9)" };
 
-    int raw_prev = gpio_get_level(btn);
-    int stable = raw_prev;
-    int agree = 0;
-    bool second = false;              /* 本次按下是双击的第二击 */
-    bool long_warned = false;
-    TickType_t t_down = 0, t_release = 0;
+    int        raw_prev[2], stable[2], agree[2];
+    TickType_t t_down[2]      = { 0, 0 };
+    bool       long_warned[2] = { false, false };
 
-    const bool woken_by_btn = (s_wake_src == WAKE_SRC_BUTTON);
-    bool wake_armed = woken_by_btn && (stable != 0);
-    TickType_t wake_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(BTN_WAKE_ARM_MS);
-    if (woken_by_btn) {
-        ESP_LOGI(TAG, "btn: woken by key, level %s",
-                 stable == 0 ? "low(held)" : "high(released)");
+    for (int i = 0; i < 2; i++) {
+        raw_prev[i] = stable[i] = gpio_get_level(pins[i]);
+        agree[i] = 0;
+        if (stable[i] == 0) t_down[i] = xTaskGetTickCount();  /* 启动时就按着 */
+    }
+
+    if (s_wake_src == WAKE_SRC_BUTTON) {
+        ESP_LOGE(TAG, "woken by btn GPIO%d (level %s)",
+                 BTN_PREV_GPIO, stable[0] == 0 ? "low(held)" : "high(released)");
     }
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(BTN_SAMPLE_MS));
         TickType_t now = xTaskGetTickCount();
-        int raw = gpio_get_level(btn);
 
-        /* 消抖：同一电平连续 BTN_DEBOUNCE_N 次采样才认为稳定 */
-        if (raw != raw_prev) {
-            raw_prev = raw;
-            agree = 0;
-        } else if (++agree >= BTN_DEBOUNCE_N && stable != raw) {
-            stable = raw;
-            agree = 0;
-            if (stable == 0) {
-                /* 按下沿 */
-                t_down = now;
-                long_warned = false;
-                second = (st == ST_WAIT_SECOND);
-                st = ST_DOWN;
-            } else if (st == ST_DOWN) {
-                /* 松开沿 */
-                if (second) {
-                    second = false;
-                    st = ST_IDLE;
-                    ESP_LOGI(TAG, "btn: double click -> carousel next");
-                    ui_post(UI_EV_CAROUSEL_NEXT);
-                } else if (wake_armed) {
-                    wake_armed = false;
-                    st = ST_IDLE;
-                    ESP_LOGI(TAG, "btn: wake + click -> carousel next");
-                    ui_post(UI_EV_CAROUSEL_NEXT);
+        for (int i = 0; i < 2; i++) {
+            int raw = gpio_get_level(pins[i]);
+
+            /* 消抖：同一电平连续 BTN_DEBOUNCE_N 次采样才认为稳定 */
+            if (raw != raw_prev[i]) {
+                raw_prev[i] = raw;
+                agree[i] = 0;
+            } else if (++agree[i] >= BTN_DEBOUNCE_N && stable[i] != raw) {
+                stable[i] = raw;
+                agree[i] = 0;
+                if (raw == 0) {
+                    t_down[i] = now;            /* 按下沿 */
+                    long_warned[i] = false;
                 } else {
-                    st = ST_WAIT_SECOND;
-                    t_release = now;
+                    /* 松开沿 = 单击 → 切图。日志级别压到 ERROR，用 LOGE 便于现场确认。 */
+                    ESP_LOGE(TAG, "btn %s click -> carousel %s", names[i],
+                             i == 0 ? "prev" : "next");
+                    ui_post(events[i]);
                 }
             }
         }
 
-        if (st == ST_DOWN) {
-            /* 按住期间持续刷新活动计时：否则空闲休眠可能先把设备睡掉，
-               20 s 长按永远走不完。 */
+        /* 长按恢复出厂：按住期间持续续命（否则空闲休眠会先把设备睡掉）。 */
+        for (int i = 0; i < 2; i++) {
+            if (stable[i] != 0) continue;
             power_activity();
-            TickType_t held = now - t_down;
-            if (!long_warned && held >= pdMS_TO_TICKS((HOLD_RESET_S - 3) * 1000)) {
-                long_warned = true;
-                ESP_LOGW(TAG, "keep holding %d s more to factory reset", 3);
+            TickType_t held = now - t_down[i];
+            if (!long_warned[i] && held >= pdMS_TO_TICKS((HOLD_RESET_S - 3) * 1000)) {
+                long_warned[i] = true;
+                ESP_LOGW(TAG, "%s: keep holding %d s more to factory reset",
+                         names[i], 3);
             }
             if (held >= pdMS_TO_TICKS(HOLD_RESET_S * 1000)) {
-                ESP_LOGW(TAG, "long press %d s: factory reset + reboot", HOLD_RESET_S);
+                ESP_LOGW(TAG, "%s: long press %d s -> factory reset + reboot",
+                         names[i], HOLD_RESET_S);
                 settings_factory_reset();
                 vTaskDelay(pdMS_TO_TICKS(300));
                 esp_restart();
             }
-        } else if (st == ST_WAIT_SECOND) {
-            if ((now - t_release) >= pdMS_TO_TICKS(BTN_DOUBLE_MS)) {
-                st = ST_IDLE;
-                ESP_LOGI(TAG, "btn: single click (wake only)");
-                power_activity();       /* 单击也算有人在用：重置空闲计时 */
-            }
-        }
-
-        if (wake_armed && (int32_t)(now - wake_deadline) >= 0) {
-            wake_armed = false;
         }
     }
 }
@@ -1158,6 +1245,10 @@ void app_main(void)
        若照旧无条件拉高，VSYS 的 5 V 会经 MOS 直接倒灌进电池（3~4 A，无 CC/CV）。
        详见 docs/方案-USB供电防倒灌-自锁门控.md 与 CONTRACT §5.4。 */
     power_lock_gpio_init();
+    /* ★ 整合板：上电复位第一时间判定自锁（power.c power_lock_early），
+       把电池开机「按住按键」的窗口从 ~1s 压缩到 bootloader 时间，轻按即开机。
+       非上电复位时该函数直接返回，不影响深睡唤醒/OTA 原有路径。 */
+    power_lock_early();
 
     /* ★ 帧缓冲必须在这里抢（R1.3.5 修启动 OOM）：NVS / settings / 任务栈 /
        WiFi 初始化会把 DRAM 大块切碎，实测到 frame_init() 时最大连续块只剩
@@ -1196,7 +1287,7 @@ void app_main(void)
     power_set_auto_wake(s_wake_src == WAKE_SRC_TIMER);
     switch (s_wake_src) {
     case WAKE_SRC_BUTTON:
-        ESP_LOGI(TAG, "wake src: button (GPIO%u)", settings_pins()->v[PIN_IDX_WAKE]);
+        ESP_LOGI(TAG, "wake src: button (GPIO%d)", BTN_PREV_GPIO);
         /* 这一击只用于唤醒、不自动切图；语义见 button_task 顶部注释。 */
         break;
     case WAKE_SRC_TIMER:
@@ -1256,8 +1347,15 @@ void app_main(void)
     xTaskCreate(display_task, "display", 4096, NULL, 4, NULL);
 
     /* R1.3.3：定时唤醒后自动切到下一张（默认开启，页面可关）。
-       事件先入队，display_task 起来即消费；图库为空时 carousel_next 自行返回。 */
-    if (s_wake_src == WAKE_SRC_TIMER && settings_get()->wake_show) {
+       事件先入队，display_task 起来即消费；图库为空时 carousel_next 自行返回。
+       ── 看板（移植自 HanInk）：若已配置看板模式，则改为调度看板渲染显示，
+       不再轮播；DM_NONE（纯传图，默认）保持原轮播/传图行为不变。 */
+    if (settings_get()->dm_mode != SETT_DM_NONE) {
+        s_dm_user_wake = (s_wake_src != WAKE_SRC_TIMER);  /* 按键/上电 = 主动唤醒 */
+        ESP_LOGI(TAG, "dm mode active (%u): schedule show (user_wake=%d)",
+                 (unsigned)settings_get()->dm_mode, (int)s_dm_user_wake);
+        ui_post(UI_EV_DM_SHOW);
+    } else if (s_wake_src == WAKE_SRC_TIMER && settings_get()->wake_show) {
         ESP_LOGI(TAG, "timer wake: auto carousel next");
         ui_post(UI_EV_CAROUSEL_NEXT);
     }

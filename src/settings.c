@@ -18,8 +18,11 @@ const pin_cfg_t PIN_PRESETS[GPIO_PRESET_NPRESET] = {
     [GPIO_PRESET_DEFAULT] = { { 0, 5, 4, 6, 7, 1, 3, 10 } },
     /* [1] 排线（R1.3.1 改版）：ADC=0 唤醒=1 BUSY=3 RST=4 DC=5 CS=6 SCK=7 DIN=10，自锁固定 2 */
     [GPIO_PRESET_LINE]    = { { 0, 1, 7, 10, 6, 5, 4, 3 } },
-    /* [2] 整合板：SCK=4 MOSI=3 CS=5 DC=6 RST=7 BUSY=10，唤醒=1，ADC=0 */
-    [GPIO_PRESET_BOARD]   = { { 0, 1, 4, 3, 5, 6, 7, 10 } },
+    /* [2] 整合板 V2（2026-11-19 原理图）：SCK=4 MOSI=3 CS=5 DC=6 RST=7 BUSY=10；
+       唤醒键=GPIO0、电池 ADC=GPIO1（2026-11-20 分压中点飞线到 IO1）→ { ADC=1, WAKE=0 }。
+       注：v[1]（WAKE）为历史槽位，自锁关闭后 power.c 已不再读它（见 power_lock_boot），
+       但 pin_cfg_valid() 要求各脚互不重复，故其值必须与 ADC 槽不同。 */
+    [GPIO_PRESET_BOARD]   = { { 1, 0, 4, 3, 5, 6, 7, 10 } },
 };
 
 bool pin_io_allowed(uint8_t io)
@@ -57,8 +60,11 @@ static const moink_settings_t DEFAULTS = {
     .panel       = EPD_PANEL_A0,
     .hflip       = 0,
     .wifi_pwr    = SETT_WIFI_PWR_LOW,   /* R1.3.3：默认改为低功率（8.5dBm） */
-    .gpio_preset = GPIO_PRESET_DEFAULT,
-    .pins        = { { 0, 5, 4, 6, 7, 1, 3, 10 } },   /* 与 PIN_PRESETS[0] 一致 */
+    /* ★ 本机为「整合板」(SCH_Schematic6)：ADC=0 唤醒(WEAK)=1 SCK=4 MOSI(DIN)=3
+       CS=5 DC=6 RST=7 BUSY=10，自锁 LOCK 固定 GPIO2。改默认预设，否则冷启动
+       按键判据读 GPIO5（实际按键在 GPIO1）→ 不自锁 → 松手断电。 */
+    .gpio_preset = GPIO_PRESET_BOARD,
+    .pins        = { { 1, 0, 4, 3, 5, 6, 7, 10 } },   /* 与 PIN_PRESETS[2] 一致（ADC=GPIO1） */
     .sleep_s     = SETT_SLEEP_3MIN,
     .timeout_action = SETT_ACTION_SLEEP,
     .line_ver    = LINE_VER_OLD,   /* R1.3.6：默认老排线（安全侧） */
@@ -71,6 +77,13 @@ static const moink_settings_t DEFAULTS = {
     .wifi_last   = 0xFF,     /* 0xFF = 尚无成功记录 */
     .net_on      = 0,
     .napt_on     = 0,
+
+    /* ── 看板（移植自 HanInk）；默认 DM_NONE = 纯传图，第一阶段不激活 ── */
+    .dm_mode     = SETT_DM_NONE,
+    .dm_rot      = 0,
+    .dm_params   = "",
+    .dm_refresh  = 0,
+    .dm_last_show = 0,
 };
 
 /* 引脚 NVS 键名（逐个 u8 存；顺序与 PIN_IDX_* 一致）。 */
@@ -136,6 +149,13 @@ void settings_init(void)
     read_u8("wifi_last", &s_cfg.wifi_last);
     read_u8("net_on", &s_cfg.net_on);
     read_u8("napt_on", &s_cfg.napt_on);
+
+    /* 看板（移植自 HanInk）：dm_* 五个键；旧固件无这些键则落在默认 DM_NONE。 */
+    read_u8("dm_mode", &s_cfg.dm_mode);
+    read_u8("dm_rot", &s_cfg.dm_rot);
+    read_str("dm_params", s_cfg.dm_params, SETT_DM_PARAMS_MAX);
+    read_u32("dm_refresh", &s_cfg.dm_refresh);
+    read_u32("dm_last_show", &s_cfg.dm_last_show);
     if (s_ok) {
         size_t need = 0;
         if (nvs_get_blob(s_nvs, "wlist", NULL, &need) == ESP_OK &&
@@ -150,6 +170,11 @@ void settings_init(void)
     if (s_cfg.line_ver > LINE_VER_NEW) s_cfg.line_ver = LINE_VER_OLD;
     if (s_cfg.wake_show) s_cfg.wake_show = 1;
 
+    /* 看板模式：越界（>5）回落 DM_NONE；dm_rot 仅 0..3。 */
+    if (s_cfg.dm_mode > SETT_DM_NONE) s_cfg.dm_mode = SETT_DM_NONE;
+    if (s_cfg.dm_rot > 3) s_cfg.dm_rot = 0;
+    s_cfg.dm_params[SETT_DM_PARAMS_MAX - 1] = '\0';
+
     /* R1.3.5：WiFi 列表校正。计数越界即视为空；字符串强制收尾；
        遇到空 SSID 就在该处截断，避免「中间空一格」让后续下标对不上。 */
     if (s_cfg.wifi_n > SETT_WIFI_MAX) s_cfg.wifi_n = 0;
@@ -161,6 +186,11 @@ void settings_init(void)
     if (s_cfg.wifi_last >= SETT_WIFI_MAX) s_cfg.wifi_last = 0xFF;
     s_cfg.net_on  = s_cfg.net_on  ? 1 : 0;
     s_cfg.napt_on = s_cfg.napt_on ? 1 : 0;
+
+    /* 2026-11-19 整合板 V2：硬件引脚已固定（SCK=4 MOSI=3 CS=5 DC=6 RST=7 BUSY=10），
+       NVS 里可能残留旧固件的 gpio_preset，会覆盖代码默认值，导致屏幕引脚错半套、
+       表现为「上电后屏幕不刷新」。除用户显式保存的自定义档外，一律强制整合板预设。 */
+    if (s_cfg.gpio_preset != GPIO_PRESET_CUSTOM) s_cfg.gpio_preset = GPIO_PRESET_BOARD;
 
     /* 引脚：预设档直接用预设表；自定义档校验失败则整体回落默认（避免半套引脚
        启动，把设备带进「屏不亮」的不可诊断状态）。 */
@@ -449,6 +479,51 @@ esp_err_t settings_set_napt(uint8_t on)
 {
     s_cfg.napt_on = on ? 1 : 0;
     store_u8("napt_on", s_cfg.napt_on);
+    settings_commit();
+    return ESP_OK;
+}
+
+/* ── 看板模式设置（移植自 HanInk）── */
+
+esp_err_t settings_set_dm_mode(uint8_t mode)
+{
+    if (mode > SETT_DM_NONE) return ESP_ERR_INVALID_ARG;   /* 0..5，5 = 纯传图 */
+    s_cfg.dm_mode = mode;
+    store_u8("dm_mode", mode);
+    settings_commit();
+    return ESP_OK;
+}
+
+esp_err_t settings_set_dm_rot(uint8_t rot)
+{
+    if (rot > 3) return ESP_ERR_INVALID_ARG;
+    s_cfg.dm_rot = rot;
+    store_u8("dm_rot", rot);
+    settings_commit();
+    return ESP_OK;
+}
+
+esp_err_t settings_set_dm_params(const char *kv)
+{
+    if (!kv || strlen(kv) >= SETT_DM_PARAMS_MAX) return ESP_ERR_INVALID_ARG;
+    strlcpy(s_cfg.dm_params, kv, SETT_DM_PARAMS_MAX);
+    store_str("dm_params", s_cfg.dm_params);
+    settings_commit();
+    return ESP_OK;
+}
+
+esp_err_t settings_set_dm_refresh(uint32_t minutes)
+{
+    s_cfg.dm_refresh = minutes;
+    store_u32("dm_refresh", minutes);
+    settings_commit();
+    return ESP_OK;
+}
+
+esp_err_t settings_set_dm_last_show(uint32_t unix_sec)
+{
+    s_cfg.dm_last_show = unix_sec;
+    store_u32("dm_last_show", unix_sec);
     settings_commit();
     return ESP_OK;
 }

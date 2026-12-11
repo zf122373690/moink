@@ -1,6 +1,10 @@
 #ifndef MOINK_POWER_H
 #define MOINK_POWER_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -14,7 +18,16 @@
  *     有上传活动则按正常 sleep_s 续命。
  */
 
-/* 配置唤醒键输入 + 电池 ADC。 */
+/* ★ 2026-11-20 整合板 V2（SCH_Schematic1_2026-11-19）双按键，均低电平有效：
+     SW2 -> GPIO0：运行态「上一张」；同时是**唯一**的深睡唤醒源
+                   （ESP32-C3 深睡 GPIO 唤醒只有 RTC 域 GPIO0~5）。
+     SW1 -> GPIO9：运行态「下一张」；数字电源域 + BOOT strapping 脚，
+                   深睡时掉电，硬件上无法作唤醒源，深睡期间不参与。
+   两脚在 power_init() 里统一配成内部上拉的输入；按键另一端接 GND。 */
+#define BTN_PREV_GPIO   0
+#define BTN_NEXT_GPIO   9
+
+/* 配置双按键输入 + 电池 ADC。 */
 void power_init(void);
 
 /* 重置空闲计时（任何上传 / 请求都调用）。 */
@@ -59,6 +72,13 @@ int power_battery_mv(void);
 /* app_main 最前面：把自锁脚定成输出低（不导通），等判据决定。 */
 void power_lock_gpio_init(void);
 
+/* ★ 整合板专用：上电复位（ESP_RST_POWERON）第一时间判定并锁存自锁。
+   在 app_main 开头调用，把「按键必须按住」的窗口从 NVS+settings 的 ~1s
+   压缩到 bootloader 的 ~300ms —— 轻按即可开机。
+   唤醒脚硬编码 GPIO1（WEAK，整合板固定布线；此刻 settings 尚未加载）。
+   非上电复位（深睡唤醒/软复位/OTA/WDT）一律不动作，走 power_lock_boot 原流程。 */
+void power_lock_early(void);
+
 /* 读出上电来源并决定是否导通自锁；返回 true = 已自锁（电池供电）。
    必须在 nvs_flash_init() + settings_init() 之后调用（要读运行时唤醒脚）。 */
 bool power_lock_boot(void);
@@ -77,5 +97,9 @@ int power_vsys_mv(void);
 
 /* 启动 200 ms 轮询（内部按板型/排线版本决定是否真的采样）。 */
 void power_usb_monitor_start(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MOINK_POWER_H */

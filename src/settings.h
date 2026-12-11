@@ -1,6 +1,10 @@
 #ifndef MOINK_SETTINGS_H
 #define MOINK_SETTINGS_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -20,6 +24,15 @@
 
 #define SETT_SSID_MAX 33
 #define SETT_PASS_MAX 65
+
+#define SETT_DM_PARAMS_MAX 384
+/* 显示模式编号（移植自 HanInk） */
+#define SETT_DM_NONE      5
+#define SETT_DM_CALENDAR  0
+#define SETT_DM_DATE      1
+#define SETT_DM_WEATHER   2
+#define SETT_DM_ALMANAC   3
+#define SETT_DM_MARKET    4
 
 /* ---------------- 多 WiFi 记忆（R1.3.5） ----------------
  *
@@ -150,6 +163,13 @@ typedef struct {
     uint8_t     wifi_last;                    /* 上次连上的下标；越界 = 无记录 */
     uint8_t     net_on;                       /* 1 = 允许连上游 WiFi */
     uint8_t     napt_on;                      /* 1 = 热点流量经 STA 转发（NAPT） */
+
+    /* ── 看板（联网显示 / 离线日历，移植自 HanInk）── */
+    uint8_t  dm_mode;        /* SETT_DM_*；DM_NONE = 纯传图（默认） */
+    uint8_t  dm_rot;         /* 看板显示方向 0..3 */
+    char     dm_params[SETT_DM_PARAMS_MAX]; /* "key=value\n" 模式参数 */
+    uint32_t dm_refresh;     /* 刷新间隔（分钟）；0 = 按模式默认 */
+    uint32_t dm_last_show;   /* 上次成功渲染的 unix 时间；0 = 从未渲染 */
 } moink_settings_t;
 
 void settings_init(void);
@@ -207,6 +227,13 @@ void settings_wifi_mark_ok(int i);
 esp_err_t settings_set_net(uint8_t on);
 esp_err_t settings_set_napt(uint8_t on);
 
+/* ── 看板模式设置（移植自 HanInk）── */
+esp_err_t settings_set_dm_mode(uint8_t mode);
+esp_err_t settings_set_dm_rot(uint8_t rot);
+esp_err_t settings_set_dm_params(const char *kv);
+esp_err_t settings_set_dm_refresh(uint32_t minutes);
+esp_err_t settings_set_dm_last_show(uint32_t unix_sec);
+
 /* 恢复出厂：擦除整个 NVS 命名空间（含热点凭据与页面热更标记）；调用方负责重启。 */
 void settings_factory_reset(void);
 
@@ -219,5 +246,9 @@ void settings_factory_reset(void);
  * 调用方在固件校验通过、确定要切槽重启之后调用。
  */
 void settings_reset_for_upgrade(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MOINK_SETTINGS_H */
