@@ -1,25 +1,26 @@
 # Name,   Type, SubType, Offset,   Size,     Flags
 # NOTE: must stay plain ASCII without a UTF-8 BOM (PIO's parser aborts on BOM).
 #
-# MoInk R1.4.0 布局（4 MB flash）—— 看板移植后沿用 HanInk 的分区尺寸：
-#   OTA 槽 1.3125M(0x150000) 各一，固件约 1.27M，余量约 80K；
-#   web 256K（页面 hot-update 存原始 HTML 186K）；
-#   store 1.0625M = 8 槽 × 128K + 64K 余量（**8 图轮播**，与 HanInk 一致）。
+# MoInk R1.4.0 布局（4 MB flash）
 #
-#   ★ 看板移植的两处体积处理，改分区前先看：
-#     1) 控制页改为 gzip 内嵌（179K -> 60K，源码改动见
-#        tools/make_index_header.py + main.c page_handler），否则 app 需 1.42M 装不下；
-#     2) store 单槽 128K、最多 8 槽，槽数由 store.c 运行时按分区大小算
-#        （STORE_SLOT_MAX = 8），不要为了塞固件把 store 砍到 1M 以下，
-#        否则轮播从 8 图掉到 5 图。
-#   ★ 分区表只能靠整包线刷改写 —— 必须用 FlashKit / factory.bin 线刷，
-#   不能从旧版本 OTA。
-#   web 分区尺寸由 ota_web.c 运行时读取、store 由 store.c 读取，
-#   切勿在任何代码里硬编码分区尺寸。
+#   ★★ 2026-11-17 取消页面分区（FB-027）：控制页只保留内嵌一份，web 分区
+#   （384 KB）整体删除，连同原来的 192 KB 尾部空闲一起并入两个 OTA 槽：
+#       槽 1216 KB -> 1408 KB（各 +192 KB），app 实际 928 KB，余量 480 KB。
+#   scratch 从 0x270000 后移到 0x2D0000（原位置会被扩大的 ota_1 覆盖）。
+#   ★ store 起始地址 0x2F0000 一动不动 —— 已有轮播图不受影响。
+#   ★ 分区表只能靠整包线刷改写：升级到本版必须刷 merged.bin，OTA 不可。
+#
+#   ☆ scratch 只存一帧（16B 头 + 最多 120000B 载荷），是「临时落点」，
+#     掉电即失效，不进 NVS、不参与轮播。
+#
+# 沿革：R1.2.0（FB-017）新增 store、OTA 槽 1.5M->1.25M、web 960K->384K；
+#   R1.4.0 流式改造新增 scratch 128 KB（两槽各缩 64 KB）；
+#   R1.4.0 再删 web（FB-027），两槽回到 1408 KB。
+#   分区尺寸一律运行时从分区表读，切勿在代码里硬编码。
 nvs,      data, nvs,     0x9000,   0x4000,
 otadata,  data, ota,     0xd000,   0x2000,
 phy,      data, phy,     0xf000,   0x1000,
-ota_0,    app,  ota_0,   0x10000,  0x150000,
-ota_1,    app,  ota_1,   0x160000, 0x150000,
-web,      data, spiffs,  0x2b0000, 0x40000,
-store,    data, spiffs,  0x2f0000, 0x110000,
+ota_0,    app,  ota_0,   0x10000,  0x160000,
+ota_1,    app,  ota_1,   0x170000, 0x160000,
+scratch,  data, undefined, 0x2D0000, 0x20000,
+store,    data, spiffs,  0x2F0000, 0x110000,

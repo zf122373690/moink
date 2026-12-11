@@ -69,7 +69,6 @@ int epd_init(void);
 
 /* 选择活动屏画像。成功返回 0。 */
 int epd_set_panel(epd_panel_t panel);
-epd_panel_t epd_get_panel(void);
 
 /*
  * ★ A1 驱动策略（R1.2.2 起只有一种，不再可切换）。
@@ -95,20 +94,22 @@ const epd_profile_t *epd_profile(void);
 const char *epd_panel_name(epd_panel_t panel);
 
 /*
- * 写帧时水平镜像开关（R1.2.2 起**保留但当前无生效档位**）。
- * 原唯一生效范围是已删除的 A1 800x600 对照档；现行 768x552 顺序档行内固定
- * 整行镜像、A0 的 180° 缓冲契约已含镜像，都不读本开关。保留函数与 NVS 键
- * 是为兼容既有调用点，后续版本可一并清理。
+ * 上下颠倒（180°）开关 —— 供「设备装反了」的用户用。
+ *
+ * ★ 为什么放在固件里：面板本身写入就带一次 180°（行倒序 + 行内镜像），
+ *   本开关再叠一次 180°，两次相抵等于**直写**；整帧、局部黑白快刷、
+ *   将来设备端渲染的日历都走同一条分支，所以朝向永远一致。
+ *   页面不再自己转 —— 否则设备端生成的内容就没人管朝向。
+ *
+ * 立即生效，不需要重启；不需要重刷当前画面（下次刷新即按新朝向）。
  */
-void epd_set_hflip(bool on);
-bool epd_get_hflip(void);
+void epd_set_vrot(bool on);
 
 /*
  * 完整显示周期，最多尝试 3 次：
  * reset -> PSR/TRES/上电 -> 写 2bpp 帧 -> 刷新 -> 断电。
  * `frame` 必须为 epd_profile()->buf_len 字节。成功返回 0。
  */
-int epd_display_2bpp(const uint8_t *frame);
 
 /* 同 epd_display_2bpp()，但显式给出本帧几何（当前只接受 768x552）。 */
 int epd_display_2bpp_wh(const uint8_t *frame, uint16_t w, uint16_t h);
@@ -126,8 +127,53 @@ bool epd_frame_geom_ok(uint16_t w, uint16_t h, uint32_t len);
  */
 int epd_clear_cycles(int cycles);
 
+/* ---------------- R1.4.2：局部黑白快刷（驱动层） ----------------
+ *
+ * 只做「黑白」：把指定像素驱动到黑或白，2 遍 pass ≈ 150 ms，对比整屏 10~40 s。
+ * 原理是把 PSR 切到寄存器 LUT（0x4B 0xF9）+ 写 2048 B 自定义波形（0x20），
+ * 再用每像素 2 bit 的**动作位**选 lane。
+ *
+ * ★★ 坐标约定：**窗口永远是整屏，行序与整帧完全相同**。
+ *   整帧路径是「面板第 j 行 ← payload 第 (551-j) 行 + 整行 180°」，页面打包时
+ *   又预旋转 180°，两者相抵所以屏幕正向。本模块一个字都不改地复用这条映射，
+ *   因此**不涉及任何窗口坐标换算**（前面几轮在窗口上反复猜轴，全部失败，故废弃）。
+ *   回调收到的 y 就是 **payload 空间**的行号 —— 与页面打包进帧的坐标完全一致。
+ *
+ * 三条明确限制：
+ *   1. **只出黑白** —— 被驱动的像素原来的黄/红会丢失，不适合照片；适合白底黑字
+ *      的时钟 / 日历 / 倒计时 / 角标这类局部更新。
+ *   2. **只有 A1 画像**（linear / JD79665 完整初始化）支持，A0 返回 -1。
+ *   3. 调用前面板必须已 epd_panel_init()（唤醒 + 上电），刷完由调用方 0x02 断电。
+ *
+ * 回调：y = payload 行号（0 = 图片最上一行），row 需填满 192 B，
+ *       每像素 2 bit：00 = 不动   01 = 驱到黑   10 = 驱到白。
+ *       调用前驱动会先把 row 清零，所以「不动」的像素不用显式写。
+ */
+typedef void (*epd_partial_row_fn)(int y, uint8_t *row, void *ctx);
+
+/* 执行一次局部黑白刷（两遍 pass）。成功返回 0。 */
+int epd_partial_apply(epd_partial_row_fn fn, void *ctx);
+
+/* 调整驱动帧数（12~48，默认 18；每帧约 8.4 ms）。帧数越多黑白越纯，时间线性增加。
+ * 下次局部刷生效（会重装 LUT）。 */
+void epd_partial_set_frames(int frames);
+
+/* 驱动层自检：正中 240x240 白底，左上 48x48 大块 + 右上 24x24 小块 + 左下 32x32 中块，
+ * invert 黑白互换。自带唤醒 / 上电 / 断电 / 深睡，不依赖页面。 */
+int epd_partial_selftest(int invert);
+
+/* 自检图案侧预旋转（0..3 = 顺时针 90°×N），用来抵消面板侧的实际旋转。
+ * 真机发现输出方向不对时用它试 4 个值，确定后页面照抄同一角度。 */
+void epd_partial_set_rot(int rot);
+
 /* 发送面板深睡命令（0x07 0xA5）。用完可安全调用。 */
 void epd_panel_deep_sleep(void);
+
+/* R30H（PLL）固定用原厂动态帧率档 0x08：低 3 位 = 帧率档位，
+   bit3 = 动态帧率使能。空闲自动降频最省电；A0 初始化序列不发 0x30，
+   只有 A1 会下发。曾试过 120 Hz 档（0x07 / 0x0F），实测整屏刷新
+   两种档位都是 ~15 s，没有收益，已整体移除（2026-11-16）。 */
+#define EPD_PLL_DYNAMIC  0x08
 
 #ifdef __cplusplus
 }

@@ -11,22 +11,25 @@
  *   captive   DNS 劫持 + OS 探测劫持（连上即弹控制页）
  *   frame     帧接收（16B 头 + CRC16 校验）+ 显示触发
  *   power     电池 ADC / 深睡 / 唤醒源 / 空闲休眠
- *   ota_web   OTA 双槽 + 控制页热更（web 分区）+ 统一升级入口
+ *   ota_web   OTA 双槽升级入口（R1.4.0 起只管固件，页面随固件走）
  *
  * 路由：
- *   GET  /                控制页（web 分区优先，否则内嵌页）
+ *   GET  /                控制页（内嵌 gzip，R1.4.0 起唯一来源）
  *   GET  /api/info        状态（版本 / 接口 / 面板 / 堆 / 电量 / 客户端数 / 联网）
  *   GET/POST /api/settings 读写设置
  *   GET/POST /api/net     上游 WiFi 列表与热点转发状态（R1.3.5）
  *   GET  /api/scan        扫描附近 WiFi（配网用，阻塞 1~2 s）
+ *   GET/POST /api/remote  远程图槽状态 / 立即同步 / 探测清单（R1.4.0）
  *   POST /api/frame       传图
- *   POST /api/upload      ★统一升级入口（自动识别 .bin 固件 / .html 控制页）
- *   POST /api/web/clear   清除已上传控制页，回退内嵌页
+ *   POST /api/upload      ★唯一升级入口（只收 .bin 固件）
+ *   GET  /api/ptest       局部黑白快刷自检（R1.4.2，调试用）
  *   POST /api/clear       残影清理
  *   POST /api/reboot      重启设备（GPIO 设置改后由页面调用）
  *   POST /api/factory     恢复出厂
  */
 #include <string.h>
+#include <stdlib.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <inttypes.h>
@@ -48,6 +51,8 @@
 #include "version.h"
 #include "epd_drv.h"
 #include "settings.h"
+#include "netdata.h"
+#include "screen.h"
 #include "netif_ap.h"
 #include "captive.h"
 #include "frame.h"
@@ -56,8 +61,10 @@
 #include "store.h"
 #include "dm_schedule.h"   /* 看板（联网显示 / 离线日历，移植自 HanInk） */
 #include "device_modes.h"  /* dmIsOnline()：判断模式是否依赖联网 */
+#include "net_fetch.h"
 
 #include "index_html.h"     /* 由 tools/make_index_header.py 固化，改页必重跑 */
+#include "diag.h"           /* 临时诊断（MOINK_DIAG），定位完置 0 */
 
 static const char *TAG = "main";
 
@@ -219,28 +226,55 @@ static int read_body(httpd_req_t *req, char *buf, size_t n)
 
 /* ---------------- 控制页 ---------------- */
 
+/* ---- 临时诊断（2026-11-16）---- */
+volatile unsigned g_req_count;
+void diag_req(const char *uri)
+{
+#if MOINK_DIAG
+    g_req_count++;
+    DIAG_E(TAG, "req %s heap=%u", uri, (unsigned)esp_get_free_heap_size());
+#else
+    (void)uri;
+#endif
+}
+
 static esp_err_t page_handler(httpd_req_t *req)
 {
+    diag_req("GET /");
     power_activity();
 
-    if (ota_web_has_page()) return ota_web_stream_page(req);
-
-    /* 页面随固件一起更新，浏览器缓存会让人误判「没生效」——必须禁缓存。
-       热更页那条路径在 ota_web_stream_page() 里同样设了 no-store。
-
-       ★ 内嵌页以 gzip 存储（179 KB -> 60 KB，省 123 KB 固件体积，为 8 槽轮播
-       留出 app 槽空间），因此必须带 Content-Encoding: gzip —— 浏览器/WebView
-       会自动解压。热更页（web 分区里存的是原始 HTML）那条路径不带该头。 */
+    /* R1.4.0：页面只有内嵌这一份（web 分区已从分区表删除）。
+       浏览器缓存会让人误判「没生效」——必须禁缓存。 */
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    /* 页面以 gzip 内嵌（238 KB -> ~55 KB）。手机浏览器都会发 Accept-Encoding: gzip；
+       真遇到不支持的客户端就明说，别发一堆它解不开的二进制。 */
+    char enc[64];
+    bool gz_ok = false;
+    if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", enc, sizeof(enc)) == ESP_OK)
+        gz_ok = (strstr(enc, "gzip") != NULL);
+    if (!gz_ok) {
+        return httpd_resp_sendstr(req,
+            "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<p style='font:16px/1.7 -apple-system,sans-serif;padding:28px'>"
+            "此页面需要浏览器支持 gzip 压缩，请用手机自带浏览器或 Chrome / Safari 打开。");
+    }
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    DIAG_E(TAG, "page gz %u B (raw %u)", index_html_gz_len, index_html_raw_len);
     return httpd_resp_send(req, (const char *)index_html_gz, index_html_gz_len);
 }
 
+
 /* ---------------- /api/info ---------------- */
+
+/* R1.4.1：清残影后台任务状态（见 clear_handler）。放在这里是为了 info_handler
+   能读到 —— 页面据此判断「清理完成」而不是靠猜秒数。 */
+static volatile bool s_clearing = false;
 
 static esp_err_t info_handler(httpd_req_t *req)
 {
+    diag_req("GET /api/info");
     power_activity();
     const moink_settings_t *s = settings_get();
     char buf[800];
@@ -262,8 +296,9 @@ static esp_err_t info_handler(httpd_req_t *req)
         "\"store_count\":%d,\"store_cur\":%d,"
         "\"wake_reason\":\"%s\",\"wake_bits\":%lu,"
         "\"net_on\":%u,\"napt\":%s,\"sta_connected\":%s,"
-        "\"sta_ssid\":\"%s\",\"sta_ip\":\"%s\",\"sta_rssi\":%d,\"usb\":%s}",
-        ota_web_page_version(), MOINK_VERSION, MOINK_API_VERSION,
+        "\"sta_ssid\":\"%s\",\"sta_ip\":\"%s\",\"sta_rssi\":%d,\"usb\":%s,"
+        "\"disp\":%s,\"clearing\":%s,\"setup_done\":%u}",
+        MOINK_VERSION, MOINK_VERSION, MOINK_API_VERSION,
         epd_panel_name((epd_panel_t)s->panel), (unsigned)s->gpio_preset,
         (unsigned long)esp_get_free_heap_size(), power_battery_mv(),
         (unsigned long)s->sleep_s, (unsigned long)s->wake_s,
@@ -274,7 +309,10 @@ static esp_err_t info_handler(httpd_req_t *req)
         s->net_on, netif_napt_active() ? "true" : "false",
         netif_sta_connected() ? "true" : "false",
         netif_sta_ssid(), netif_sta_ip(), netif_sta_rssi(),
-        power_usb_powered() ? "true" : "false");
+        power_usb_powered() ? "true" : "false",
+        frame_displaying() ? "true" : "false",
+        s_clearing ? "true" : "false",
+        s->setup_done);
     if (n < 0 || n >= (int)sizeof(buf)) buf[sizeof(buf) - 1] = '\0';
 
     httpd_resp_set_type(req, "application/json");
@@ -283,27 +321,42 @@ static esp_err_t info_handler(httpd_req_t *req)
 
 /* ---------------- /api/settings ---------------- */
 
+static void json_esc(const char *in, char *out, size_t n);   /* 定义在下方 */
+
 static esp_err_t settings_get_handler(httpd_req_t *req)
 {
+    diag_req("GET /api/settings");
     power_activity();
     const moink_settings_t *s = settings_get();
-    char buf[640];
 
-    snprintf(buf, sizeof(buf),
-        "{\"panel\":%u,\"hflip\":%u,\"wifi_pwr\":%u,\"gpio_preset\":%u,"
+    /* 放 static：R1.4.0 加了 url / 用户名后最长约 500 B，httpd 任务栈只有 4 KB。 */
+    static char buf[1024];
+    char url[SETT_URL_MAX * 2], usr[SETT_USER_MAX * 2];
+    json_esc(s->remote_url, url, sizeof(url));
+    json_esc(s->remote_user, usr, sizeof(usr));
+
+    int off = snprintf(buf, sizeof(buf),
+        "{\"panel\":%u,\"vrot\":%u,\"wifi_pwr\":%u,\"gpio_preset\":%u,"
         "\"pins\":[%u,%u,%u,%u,%u,%u,%u,%u],"
         "\"sleep_s\":%lu,\"timeout_action\":%u,\"line_v\":%u,"
         "\"wake_s\":%lu,\"wake_show\":%u,"
-        "\"ssid\":\"%s\",\"pass_set\":%s}",
-        s->panel, s->hflip, s->wifi_pwr, s->gpio_preset,
+        "\"ssid\":\"%s\",\"pass_set\":%s,"
+        "\"r_mode\":%u,\"r_url\":\"%s\",\"r_user\":\"%s\","
+        "\"r_pass_set\":%s,\"r_slot\":%d,\"r_count\":%d,\"setup_done\":%u}",
+        s->panel, s->vrot, s->wifi_pwr, s->gpio_preset,
         s->pins.v[0], s->pins.v[1], s->pins.v[2], s->pins.v[3],
         s->pins.v[4], s->pins.v[5], s->pins.v[6], s->pins.v[7],
         (unsigned long)s->sleep_s, s->timeout_action, s->line_ver,
         (unsigned long)s->wake_s, s->wake_show,
-        s->ap_ssid, s->ap_pass[0] ? "true" : "false");
+        s->ap_ssid, s->ap_pass[0] ? "true" : "false",
+        s->remote_mode, url, usr,
+        s->remote_pass[0] ? "true" : "false",
+        s->remote_slot == 0xFF ? -1 : (int)s->remote_slot,
+        net_fetch_count(), s->setup_done);
+    if (off > (int)sizeof(buf) - 1) off = (int)sizeof(buf) - 1;
 
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, buf, strlen(buf));
+    return httpd_resp_send(req, buf, (size_t)off);
 }
 
 /* FB-014②：AP 配置延迟应用 —— 先把 200 应答发回给页面，300ms 后再把新配置
@@ -320,21 +373,23 @@ static void ap_apply_timer_cb(void *arg)
 
 static esp_err_t settings_post_handler(httpd_req_t *req)
 {
+    diag_req("POST /api/settings");
     power_activity();
     char body[512];
     read_body(req, body, sizeof(body));
 
     char v[SETT_PASS_MAX];
     bool ap_changed = false;
-    bool panel_changed = false, hflip_changed = false;
+    bool panel_changed = false, vrot_changed = false;
 
     if (kv_get(body, "panel", v, sizeof(v))) {
         settings_set_panel((uint8_t)atoi(v));
         panel_changed = true;
     }
-    if (kv_get(body, "hflip", v, sizeof(v))) {
-        settings_set_hflip((uint8_t)atoi(v));
-        hflip_changed = true;
+    /* 上下颠倒（R1.4.2 由页面搬进固件）：整帧 / 局部刷 / 设备端渲染共用同一条分支。 */
+    if (kv_get(body, "vrot", v, sizeof(v))) {
+        settings_set_vrot((uint8_t)atoi(v));
+        vrot_changed = true;
     }
     /* GPIO 设置（R1.2.2）：preset 0/1/2 用固定预设，3 = 自定义（须带 8 个引脚）。
        引脚变更只落盘、不改运行时——SPI 总线与 ADC 通道在启动时按引脚初始化，
@@ -374,12 +429,42 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
     }
     if (kv_get(body, "wake_s", v, sizeof(v))) {
         settings_set_wake((uint32_t)atoi(v));
+        power_schedule_reset();   /* R1.4.3-17：唤醒间隔改了，旧档期作废 */
     }
     if (kv_get(body, "wake_show", v, sizeof(v))) {
         settings_set_wake_show((uint8_t)atoi(v));
+        /* R1.4.3-15 互斥（以最后设置为主）：开「唤醒后切图」→ 自动关看板节奏。
+           screen_set_auto 只清开关、保留 wake_s 定时链，切图接着用。 */
+        if (atoi(v)) screen_set_auto(false);
     }
     if (kv_get(body, "line_v", v, sizeof(v))) {
         settings_set_line_ver((uint8_t)atoi(v));
+    }
+    /* R1.4.1：首次引导完成标记。引导页最后一步写 1；恢复出厂会整体擦掉。 */
+    if (kv_get(body, "setup_done", v, sizeof(v))) {
+        settings_set_setup_done((uint8_t)atoi(v));
+    }
+
+    /* R1.4.0 远程图槽：模式 / 地址 / 认证。
+       r_url 传空串 = 清除；缺省 = 保持。r_pass 空串 = 清除密码。 */
+    char rurl[SETT_URL_MAX];
+    if (kv_get(body, "r_mode", v, sizeof(v))) {
+        if (settings_set_remote_mode((uint8_t)atoi(v)) != ESP_OK)
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad r_mode");
+    }
+    if (kv_get(body, "r_url", rurl, sizeof(rurl))) {
+        if (settings_set_remote_url(rurl) != ESP_OK)
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "url too long");
+    }
+    {
+        char ruser[SETT_USER_MAX], rpass[SETT_RPASS_MAX];
+        bool have_user = kv_get(body, "r_user", ruser, sizeof(ruser));
+        bool have_rpass = kv_get(body, "r_pass", rpass, sizeof(rpass));
+        if (have_user || have_rpass) {
+            if (settings_set_remote_auth(have_user ? ruser : NULL,
+                                         have_rpass ? rpass : NULL) != ESP_OK)
+                return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "auth too long");
+        }
     }
 
     /* 热点凭据（FB-014①）：单字段可改 —— pass 键缺省 = 保持当前密码，
@@ -395,7 +480,7 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
 
     /* 应用到运行时。 */
     if (panel_changed) epd_set_panel((epd_panel_t)settings_get()->panel);
-    if (hflip_changed) epd_set_hflip(settings_get()->hflip != 0);
+    if (vrot_changed) epd_set_vrot(settings_get()->vrot != 0);
 
     httpd_resp_set_type(req, "text/plain");
     esp_err_t err = httpd_resp_sendstr(req, gpio_changed ? "OK GPIO" : "OK");
@@ -526,11 +611,11 @@ static esp_err_t net_get_handler(httpd_req_t *req)
     off += snprintf(buf + off, sizeof(buf) - (size_t)off,
         "{\"on\":%u,\"napt_on\":%u,\"napt\":%s,\"connected\":%s,"
         "\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"trying\":%d,"
-        "\"count\":%d,\"list\":[",
-        s->net_on, s->napt_on, netif_napt_active() ? "true" : "false",
+        "\"reason\":%d,\"count\":%d,\"list\":[",
+        s->net_on, netif_napt_active() ? 1 : 0, netif_napt_active() ? "true" : "false",
         netif_sta_connected() ? "true" : "false",
         netif_sta_ssid(), netif_sta_ip(), netif_sta_rssi(),
-        netif_sta_trying(), settings_wifi_count());
+        netif_sta_trying(), netif_sta_reason(), settings_wifi_count());
 
     for (int i = 0; i < settings_wifi_count(); i++) {
         const sett_wifi_t *w = settings_wifi_at(i);
@@ -647,7 +732,92 @@ static esp_err_t scan_get_handler(httpd_req_t *req)
     return httpd_resp_send(req, buf, (size_t)off);
 }
 
+/* ---------------- /api/remote（R1.4.0 远程图槽） ----------------
+ *
+ * GET  {"mode":0|1|2,"url":"..","count":N,"slot":N,"busy":bool,"err":N,"online":bool}
+ * POST act=sync   立即同步一次（起任务，异步刷屏，不阻塞 httpd）
+ *      act=probe  只拉清单，返回 {"count":N,"err":N}；等 STA 最长 15 s
+ *
+ * 只手动触发，不做轮询：同步会刷整屏（2~45 s），轮询等于把设备钉在刷屏里。
+ */
+static esp_err_t remote_get_handler(httpd_req_t *req)
+{
+    power_activity();
+    const moink_settings_t *s = settings_get();
+    static char buf[512];
+    char url[SETT_URL_MAX * 2];
+    json_esc(s->remote_url, url, sizeof(url));
+
+    int off = snprintf(buf, sizeof(buf),
+        "{\"mode\":%u,\"url\":\"%s\",\"count\":%d,\"slot\":%d,"
+        "\"busy\":%s,\"err\":%d,\"online\":%s}",
+        s->remote_mode, url, net_fetch_count(),
+        s->remote_slot == 0xFF ? -1 : (int)s->remote_slot,
+        net_fetch_busy() ? "true" : "false",
+        net_fetch_last_err(), netif_sta_connected() ? "true" : "false");
+    if (off > (int)sizeof(buf) - 1) off = (int)sizeof(buf) - 1;
+
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, (size_t)off);
+}
+
+static esp_err_t remote_post_handler(httpd_req_t *req)
+{
+    power_activity();
+    char body[256];
+    read_body(req, body, sizeof(body));
+
+    char act[16] = "";
+    kv_get(body, "act", act, sizeof(act));
+
+    if (strcmp(act, "sync") == 0) {
+        int r = net_fetch_sync_async();
+        if (r == NF_ERR_BUSY){
+            /* IDF 6.1 的 httpd_err_code_t 没有 409 项（send_err 是 switch 枚举），
+               显式设状态行才能守住 CONTRACT 的「同步忙时 409」。 */
+            httpd_resp_set_status(req, "409 Conflict");
+            httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
+            return httpd_resp_send(req, "busy", HTTPD_RESP_USE_STRLEN);
+        }
+        if (r != 0)
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no mem");
+        return httpd_resp_sendstr(req, "OK SYNC");
+    }
+    if (strcmp(act, "probe") == 0) {
+        /* R1.4.1：未连上游时不再在这里干等 15 s。net_fetch_probe() 内部的
+           wait_online() 会阻塞 httpd 单任务，而「探测」是页面上随手就能点的
+           按钮 —— 一按整站就哑 15 s，正在传的图也被拖到前端超时。 */
+        if (!netif_sta_connected()) {
+            static char b0[48];
+            int o0 = snprintf(b0, sizeof(b0), "{\"count\":-1,\"err\":%d}", NF_ERR_OFF);
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_send(req, b0, (size_t)o0);
+        }
+        int n = net_fetch_probe();
+        static char b[64];
+        int off = snprintf(b, sizeof(b), "{\"count\":%d,\"err\":%d}",
+                          n < 0 ? -1 : n, net_fetch_last_err());
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_send(req, b, (size_t)off);
+    }
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad action");
+}
+
 /* ---------------- /api/clear / /api/factory ---------------- */
+
+/* R1.4.1：清残影**改为后台执行**。
+ * 2~4 轮整屏清屏最长约 60 s，而 IDF 的 httpd 是单任务 select 循环 ——
+ * handler 不返回，整个网页（包括上传）就全部无响应，前端只能等到超时再来一次，
+ * 看起来就是「一直卡在上传中」。现在立即回 202，清屏在独立任务里持帧锁做。
+ * 页面侧因此把文案从「已完成」改成「已开始」。 */
+static void clear_task(void *arg)
+{
+    int cycles = (int)(intptr_t)arg;
+    int r = frame_clear_cycles(cycles);   /* 内部持帧锁，防与传图并发互踩 */
+    ESP_LOGI(TAG, "ghost clear x%d -> %d", cycles, r);
+    s_clearing = false;
+    vTaskDelete(NULL);
+}
 
 static esp_err_t clear_handler(httpd_req_t *req)
 {
@@ -658,11 +828,225 @@ static esp_err_t clear_handler(httpd_req_t *req)
     if (cycles < 1) cycles = 1;
     if (cycles > 4) cycles = 4;
 
-    ESP_LOGI(TAG, "ghost clear x%d", cycles);
-    int r = frame_clear_cycles(cycles);   /* R1.0.8：持帧锁，防与传图并发互踩 */
-    if (r != 0) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "clear failed");
     httpd_resp_set_type(req, "text/plain");
-    return httpd_resp_sendstr(req, "OK");
+    if (s_clearing) {
+        httpd_resp_set_status(req, "202 Accepted");
+        return httpd_resp_sendstr(req, "BUSY CLEARING");
+    }
+    s_clearing = true;
+    if (xTaskCreate(clear_task, "ghostclr", 4096,
+                    (void *)(intptr_t)cycles, 4, NULL) != pdPASS) {
+        s_clearing = false;
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no mem");
+    }
+    ESP_LOGI(TAG, "ghost clear x%d queued", cycles);
+    httpd_resp_set_status(req, "202 Accepted");
+    return httpd_resp_sendstr(req, "OK CLEARING");
+}
+
+/* ---------------- /api/ptest（R1.4.2 调试：局部快刷自检） ----------------
+ *
+ * 只在 A1 画像有效：在左上角 (24,24) 画 240x120 黑白块（左黑右白），每次调用反相。
+ * 同样走「立即 202 + 后台任务」，不让 1~2 s 的面板初始化堵住 httpd 单任务循环。
+ * 这是驱动层验证入口，页面暂不接；确认链路后再做设备端渲染的时钟/日历。
+ */
+static volatile bool s_ptest;
+static int s_ptest_rot;        /* 自检图案预旋转（0..3），只在调试接口里用 */
+static int s_ptest_frames = 18;/* 自检驱动帧数 */
+
+static void ptest_task(void *arg)
+{
+    (void)arg;
+    int r = frame_partial_selftest();     /* 内部持帧锁 + power_busy */
+    ESP_LOGI(TAG, "partial selftest -> %d", r);
+    s_ptest = false;
+    vTaskDelete(NULL);
+}
+
+static esp_err_t ptest_handler(httpd_req_t *req)
+{
+    power_activity();
+    /* ★ kv_get 只认 "k=v&k=v" 这份查询串，必须先把 '?' 之前的路径切掉。
+       之前直接把 req->uri 传进去，前缀 "/api/ptest?" 永远匹配不上，
+       于是 ?f= / ?rot= 全部静默失效（四个角度画面一模一样就是这个原因）。 */
+    char v[16];
+    const char *q = strchr(req->uri, '?');
+    if (q) {
+        /* ?f=NN 调驱动帧数（12~48）：18 是参考配方，想更黑更白就往上调，代价是线性增加。 */
+        if (kv_get(q + 1, "f", v, sizeof(v))) {
+            s_ptest_frames = atoi(v);
+            frame_partial_set_frames(s_ptest_frames);
+        }
+        /* ?rot=N（0..3）：自检图案顺时针预旋转 90°×N，用来抵消面板侧的实际旋转。 */
+        if (kv_get(q + 1, "rot", v, sizeof(v))) {
+            s_ptest_rot = atoi(v) & 3;
+            frame_partial_set_rot(s_ptest_rot);
+        }
+    }
+    httpd_resp_set_type(req, "text/plain");
+    if (s_ptest) {
+        httpd_resp_set_status(req, "202 Accepted");
+        return httpd_resp_send(req, "BUSY", HTTPD_RESP_USE_STRLEN);
+    }
+    s_ptest = true;
+    if (xTaskCreate(ptest_task, "ptest", 4096, NULL, 4, NULL) != pdPASS) {
+        s_ptest = false;
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no mem");
+    }
+    /* 回显参数：能在浏览器里直接确认这次请求到底有没有被接受。 */
+    char msg[48];
+    snprintf(msg, sizeof(msg), "OK PARTIAL rot=%d f=%d", s_ptest_rot, s_ptest_frames);
+    httpd_resp_set_status(req, "202 Accepted");
+    return httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);
+}
+
+/* ---------------- /api/time · /api/weather · /api/screen（R1.4.3 自动刷新） ---------
+ *
+ * 契约（细节见 docs/CONTRACT.md）：
+ *   GET  /api/time                      → 当前时间与可信标志
+ *   POST /api/time   unix=<秒> | hh=&mm= → 页面或 App 手填时间
+ *   GET  /api/weather [?city=..&fetch=1] → 天气快照；fetch=1 触发后台拉取
+ *   GET  /api/screen                     → 模板 / 自动刷新配置
+ *   POST /api/screen tpl=&auto=&min=&city=&apply=1
+ *
+ * 为什么天气拉取要异步：httpd 是单任务 select 循环，一次 HTTP GET 最长 9 s，
+ * 同步做会把整站卡死 9 s（页面轮询也跟着停）。这里统一 202 + 轮询。
+ */
+
+static char s_wx_city[32];
+static volatile bool s_wx_busy;
+
+static void wx_task(void *arg)
+{
+    (void)arg;
+    const int r = netdata_weather_fetch(s_wx_city[0] ? s_wx_city : screen_city());
+    ESP_LOGI(TAG, "weather fetch -> %d", r);
+    s_wx_busy = false;
+    vTaskDelete(NULL);
+}
+
+static esp_err_t time_handler(httpd_req_t *req)
+{
+    power_activity();
+
+    if (req->method == HTTP_POST) {
+        char body[96] = { 0 };
+        read_body(req, body, sizeof(body));
+        char v[24];
+        if (kv_get(body, "unix", v, sizeof(v))) {
+            netdata_set_unix(strtoull(v, NULL, 10));
+        } else {
+            char hh[8] = { 0 }, mm[8] = { 0 };
+            if (kv_get(body, "hh", hh, sizeof(hh)) & kv_get(body, "mm", mm, sizeof(mm))) {
+                struct tm tm;
+                netdata_get_tm(&tm);
+                tm.tm_hour = atoi(hh);
+                tm.tm_min = atoi(mm);
+                tm.tm_sec = 0;
+                netdata_set_unix((uint64_t)mktime(&tm));
+            }
+        }
+    }
+
+    struct tm tm;
+    netdata_get_tm(&tm);
+    char out[192];
+    snprintf(out, sizeof(out),
+             "{\"ok\":true,\"valid\":%s,\"unix\":%lld,\"y\":%d,\"mo\":%d,\"d\":%d,"
+             "\"h\":%d,\"mi\":%d,\"wd\":%d,\"tz\":\"CST-8\"}",
+             netdata_time_valid() ? "true" : "false",
+             (long long)time(NULL), tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+             tm.tm_hour, tm.tm_min, (tm.tm_wday + 6) % 7);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t weather_handler(httpd_req_t *req)
+{
+    power_activity();
+
+    char city[32] = { 0 }, f[8] = { 0 };
+    const char *q = strchr(req->uri, '?');
+    if (q) {
+        kv_get(q + 1, "city", city, sizeof(city));
+        kv_get(q + 1, "fetch", f, sizeof(f));
+    }
+
+    int started = 0;
+    if (strcmp(f, "1") == 0 && !s_wx_busy) {
+        snprintf(s_wx_city, sizeof(s_wx_city), "%s", city);
+        s_wx_busy = true;
+        if (xTaskCreate(wx_task, "wx", 8192, NULL, 4, NULL) == pdPASS) {
+            started = 1;
+        } else {
+            s_wx_busy = false;
+        }
+    }
+
+    const weather_data_t *w = netdata_weather();
+    /* 描述里可能带引号，进 JSON 前先过滤成空格 */
+    char summary[24];
+    snprintf(summary, sizeof(summary), "%s", w->summary);
+    for (char *c = summary; *c; c++) if (*c == '"' || *c == '\\') *c = ' ';
+
+    char out[288];
+    int wx_err = 0, wx_eno = 0;
+    const char *wx_note = "", *wx_src = "";
+    netdata_weather_diag(&wx_err, &wx_eno, &wx_note, &wx_src);
+    snprintf(out, sizeof(out),
+             "{\"ok\":true,\"busy\":%s,\"started\":%d,\"valid\":%s,\"temp\":%d,"
+             "\"hum\":%u,\"cond\":%d,\"summary\":\"%s\",\"age\":%lld,"
+             "\"src\":\"%s\",\"err\":%d,\"eno\":%d,\"note\":\"%s\"}",
+             s_wx_busy ? "true" : "false", started,
+             w->valid ? "true" : "false", w->temperature_c10 / 10,
+             (unsigned)w->humidity, (int)w->condition, summary,
+             w->valid ? (long long)(time(NULL) - (time_t)w->updated_unix) : -1LL,
+             wx_src, wx_err, wx_eno, wx_note);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t screen_handler(httpd_req_t *req)
+{
+    power_activity();
+
+    if (req->method == HTTP_POST) {
+        char body[192] = { 0 };
+        read_body(req, body, sizeof(body));
+
+        char v[32];
+        int tpl = screen_template();
+        bool auto_on = screen_auto_enabled();
+        int minutes = screen_auto_minutes();
+        char city[32];
+        snprintf(city, sizeof(city), "%s", screen_city());
+        bool changed = false, apply = false;
+
+        if (kv_get(body, "tpl", v, sizeof(v))) { tpl = atoi(v); changed = true; }
+        if (kv_get(body, "auto", v, sizeof(v))) { auto_on = atoi(v) != 0; changed = true; }
+        if (kv_get(body, "min", v, sizeof(v))) { minutes = atoi(v); changed = true; }
+        if (kv_get(body, "city", v, sizeof(v))) { snprintf(city, sizeof(city), "%.31s", v); changed = true; }
+        if (kv_get(body, "apply", v, sizeof(v))) { apply = atoi(v) != 0; }
+
+        if (changed) screen_configure(tpl, auto_on, minutes, city);
+
+        if (apply) {
+            int r = screen_apply_async(tpl == UI_TPL_NONE ? UI_TPL_CAL_PORT : tpl);
+            httpd_resp_set_status(req, r == 0 ? "202 Accepted" : "409 Conflict");
+        }
+    }
+
+    char out[192];
+    snprintf(out, sizeof(out),
+             "{\"ok\":true,\"tpl\":%d,\"auto\":%s,\"min\":%d,\"city\":\"%s\","
+             "\"busy\":%s,\"time_ok\":%s,\"weather_ok\":%s}",
+             screen_template(), screen_auto_enabled() ? "true" : "false",
+             screen_auto_minutes(), screen_city(),
+             screen_busy() ? "true" : "false",
+             netdata_time_valid() ? "true" : "false",
+             netdata_weather()->valid ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t factory_handler(httpd_req_t *req)
@@ -671,7 +1055,7 @@ static esp_err_t factory_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_sendstr(req, "OK");
     vTaskDelay(pdMS_TO_TICKS(500));
-    esp_restart();
+    power_restart();
     return ESP_OK;
 }
 
@@ -721,6 +1105,7 @@ static void b64_send_chunked(httpd_req_t *req, const uint8_t *in, size_t n)
 
 static esp_err_t carousel_list_handler(httpd_req_t *req)
 {
+    diag_req("GET /api/carousel/list");
     power_activity();
     int count = 0, cur = 0;
     store_meta_get(&count, &cur);
@@ -923,6 +1308,7 @@ static esp_err_t carousel_full_handler(httpd_req_t *req)
      与 carousel_full_handler 同口径；页面据此提示「这张图已不在」。 */
 static esp_err_t carousel_show_handler(httpd_req_t *req)
 {
+    diag_req("POST /api/carousel/show");
     power_activity();
     char qbuf[40], vs[8];
     if (httpd_req_get_url_query_len(req) <= 0 ||
@@ -956,7 +1342,7 @@ static esp_err_t reboot_handler(httpd_req_t *req)
     httpd_resp_sendstr(req, "OK rebooting");
     ESP_LOGW(TAG, "reboot requested by page");
     vTaskDelay(pdMS_TO_TICKS(500));
-    esp_restart();
+    power_restart();
     return ESP_OK;
 }
 
@@ -981,12 +1367,24 @@ static httpd_handle_t start_server(void)
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.stack_size = HTTPD_STACK;
     cfg.max_uri_handlers = HTTPD_MAX_URI;
-    /* iOS 会并发发起多条 captive 探测连接；容量与 Espressif 官方 captive portal
-       示例保持一致，避免低上限下探测连接被 LRU 提前清掉。 */
-    cfg.max_open_sockets = 13;
+    /* ★ 容量账（R1.4.2 重算）：帧数据改流式后 post-net 堆约 180 KB（改前 71 KB）。
+       每条 TCP 按 (TCP_SND_BUF + TCP_WND) = 11.5 KB 计（5760 + 5760），
+       10 条满配约 115 KB —— 但这是「10 条同时满载」的上界，实际只有上传那 1 条会跑满，
+       其余只是空闲长连接（keep-alive 5 s 自动关）。
+       为什么要 10：一部手机开页面 + 若干 XHR + 心跳会占 3~4 条，8 条时第二部手机
+       只能靠 lru_purge 抢别人正在用的 socket，表现就是「连不上」。
+       LWIP_MAX_SOCKETS=16，留 ~6 条给 DNS / 远程抓图 / NAPT，仍有余量。 */
+    cfg.max_open_sockets = 10;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;
     cfg.send_wait_timeout = 10;
+    /* ★ 「刷新几次就打不开」的治本项：浏览器每开一次页面会新建 4~6 条连接，
+       每条关闭后还要在 TIME_WAIT 挂 2xMSL，PCB 一旦堆到 LWIP_MAX_ACTIVE_TCP
+       就再也建不了新连接。开长连接复用后，一次加载只建 2~3 条，idle 5 s 到点自关。 */
+    cfg.keep_alive_enable = true;
+    cfg.keep_alive_idle = 5;
+    cfg.keep_alive_interval = 3;
+    cfg.keep_alive_count = 2;
 
     httpd_handle_t server = NULL;
     if (httpd_start(&server, &cfg) != ESP_OK) {
@@ -996,6 +1394,12 @@ static httpd_handle_t start_server(void)
 
     httpd_uri_t routes[] = {
         { .uri = "/",               .method = HTTP_GET,    .handler = page_handler,         .user_ctx = NULL },
+        { .uri = "/api/ptest",      .method = HTTP_GET,    .handler = ptest_handler,        .user_ctx = NULL },
+        { .uri = "/api/time",        .method = HTTP_GET,    .handler = time_handler,         .user_ctx = NULL },
+        { .uri = "/api/time",        .method = HTTP_POST,   .handler = time_handler,         .user_ctx = NULL },
+        { .uri = "/api/weather",     .method = HTTP_GET,    .handler = weather_handler,      .user_ctx = NULL },
+        { .uri = "/api/screen",      .method = HTTP_GET,    .handler = screen_handler,       .user_ctx = NULL },
+        { .uri = "/api/screen",      .method = HTTP_POST,   .handler = screen_handler,       .user_ctx = NULL },
         { .uri = "/api/info",       .method = HTTP_GET,    .handler = info_handler,         .user_ctx = NULL },
         { .uri = "/api/settings",   .method = HTTP_GET,    .handler = settings_get_handler, .user_ctx = NULL },
         { .uri = "/api/settings",   .method = HTTP_POST,   .handler = settings_post_handler,.user_ctx = NULL },
@@ -1004,6 +1408,8 @@ static httpd_handle_t start_server(void)
         { .uri = "/api/net",        .method = HTTP_GET,    .handler = net_get_handler,      .user_ctx = NULL },
         { .uri = "/api/net",        .method = HTTP_POST,   .handler = net_post_handler,     .user_ctx = NULL },
         { .uri = "/api/scan",       .method = HTTP_GET,    .handler = scan_get_handler,     .user_ctx = NULL },
+        { .uri = "/api/remote",     .method = HTTP_GET,    .handler = remote_get_handler,   .user_ctx = NULL },
+        { .uri = "/api/remote",     .method = HTTP_POST,   .handler = remote_post_handler,  .user_ctx = NULL },
         { .uri = "/api/frame",      .method = HTTP_POST,   .handler = frame_upload_handler, .user_ctx = NULL },
         { .uri = "/api/carousel/clear", .method = HTTP_POST, .handler = clear_carousel_handler, .user_ctx = NULL },
         { .uri = "/api/carousel/list",  .method = HTTP_GET,  .handler = carousel_list_handler,  .user_ctx = NULL },
@@ -1046,6 +1452,25 @@ static void frame_task(void *arg)
         }
     }
 }
+
+#if MOINK_DIAG
+/* 临时诊断：每 3 秒一行心跳。芯片活着但 httpd 卡住时，这里会继续刷；
+   若心跳也停了，说明是 CPU 侧死了（死循环 / 死锁 / 掉电）。 */
+static void diag_hb_task(void *arg)
+{
+    (void)arg;
+    int64_t t0 = esp_timer_get_time() / 1000;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        DIAG_E(TAG, "[hb] up=%llds heap=%u min=%u blk=%u req=%u pll=%02X",
+               (long long)((esp_timer_get_time() / 1000 - t0) / 1000),
+               (unsigned)esp_get_free_heap_size(),
+               (unsigned)esp_get_minimum_free_heap_size(),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+               (unsigned)g_req_count);
+    }
+}
+#endif
 
 static void idle_monitor_task(void *arg)
 {
@@ -1097,9 +1522,22 @@ static void carousel_show(int slot)
     ESP_LOGI(TAG, "carousel: show slot %d (count %d)", slot, count);
 }
 
-/* 切到下一张。count<=0 时无动作。 */
+/* 切到下一张。count<=0 时无动作。
+   R1.4.0：开了远程图槽就先取远程，取不到一律回退本地 —— 绝不允许「远程失败
+   就什么都不显示」。远程下载全程持帧缓冲锁（5~30 s），期间上传会 5 s 超时
+   返回 busy，这是刻意接受的副作用。 */
 static void carousel_next(void)
 {
+    const moink_settings_t *st = settings_get();
+    if (st->remote_mode != SETT_REMOTE_OFF && st->remote_url[0]) {
+        if (net_fetch_display() == 0) {
+            ESP_LOGI(TAG, "carousel: remote frame shown");
+            return;
+        }
+        ESP_LOGW(TAG, "carousel: remote failed (err %d), fall back to local",
+                 net_fetch_last_err());
+    }
+
     int count = 0, cur = 0;
     store_meta_get(&count, &cur);
     if (count <= 0) return;
@@ -1151,6 +1589,12 @@ static void display_task(void *arg)
             break;
         }
         power_activity();
+        /* R1.4.3-15：定时唤醒的自动切图完成 → 立即允许回睡。
+           必须放在 power_activity() 之后：activity 会重置空闲计时，
+           完成标记要在它后面拨满才有效；期间有 HTTP 请求会再次重置，
+           用户在线时不会被踢去睡觉。 */
+        if (m.ev == UI_EV_CAROUSEL_NEXT && s_wake_src == WAKE_SRC_TIMER)
+            power_auto_work_done();
     }
 }
 
@@ -1230,7 +1674,7 @@ static void button_task(void *arg)
                          names[i], HOLD_RESET_S);
                 settings_factory_reset();
                 vTaskDelay(pdMS_TO_TICKS(300));
-                esp_restart();
+                power_restart();
             }
         }
     }
@@ -1272,6 +1716,8 @@ void app_main(void)
     }
 
     settings_init();
+    netdata_init();     /* 时区 + 天气数据层（R1.4.3） */
+    screen_init();      /* 模板 / 自动刷新配置（独立 NVS 键） */
 
     /* ★ 电源判据（R1.3.6）：必须在 settings_init() 之后 —— 判据要读运行时解析
        出来的唤醒脚。冷启动只认按键（按键松 = 有外部电源 = 不自锁），运行中靠
@@ -1285,6 +1731,8 @@ void app_main(void)
     s_wake_bits = power_wakeup_causes();
     s_wake_src  = wake_src_from_bits(s_wake_bits);
     power_set_auto_wake(s_wake_src == WAKE_SRC_TIMER);
+    /* R1.4.3-17：按键唤醒只是看一眼 → 保留原定刷新的剩余档期，不把节奏推后。 */
+    if (s_wake_src == WAKE_SRC_BUTTON) power_keep_auto_schedule();
     switch (s_wake_src) {
     case WAKE_SRC_BUTTON:
         ESP_LOGI(TAG, "wake src: button (GPIO%d)", BTN_PREV_GPIO);
@@ -1303,7 +1751,7 @@ void app_main(void)
     }
 
     power_init();       /* 配好按键脚与电池 ADC，按键任务依赖它 */
-    power_usb_monitor_start();   /* R1.3.6：自锁态下每 200 ms 查 USB（新排线内部跳过） */
+    power_usb_monitor_start();   /* 2026-11-17：仅 FPC 老排线建 200 ms USB 轮询 */
 
     /* 按键识别尽早启动（上电后约 0.3 s）：双击的第二击才来得及被采样到。
        本任务只投事件、不刷屏，display_task 就绪前投来的事件先在队列里排着。 */
@@ -1319,7 +1767,7 @@ void app_main(void)
         ESP_LOGE(TAG, "EPD init failed");
     }
     epd_set_panel((epd_panel_t)settings_get()->panel);
-    epd_set_hflip(settings_get()->hflip != 0);
+    epd_set_vrot(settings_get()->vrot != 0);
 
     ESP_LOGE(TAG, "[heap] pre-fb  free=%u largest=%u min=%u",
              (unsigned)esp_get_free_heap_size(),
@@ -1343,21 +1791,43 @@ void app_main(void)
 
     xTaskCreate(frame_task, "frame", 4096, NULL, 5, NULL);
     xTaskCreate(idle_monitor_task, "idle_mon", 3072, NULL, 4, NULL);
+#if MOINK_DIAG
+    xTaskCreate(diag_hb_task, "diag_hb", 3072, NULL, 1, NULL);   /* 临时诊断 */
+#endif
     /* 刷屏任务最后启动：store / epd / frame 全部就绪后才可能消费到切图事件 */
-    xTaskCreate(display_task, "display", 4096, NULL, 4, NULL);
+    /* R1.4.0：display_task 现在可能直接跑远程取图（HTTP 客户端 + 帧校验），
+       4 KB 栈不够，提到 6 KB。 */
+    xTaskCreate(display_task, "display", 6144, NULL, 4, NULL);
 
     /* R1.3.3：定时唤醒后自动切到下一张（默认开启，页面可关）。
        事件先入队，display_task 起来即消费；图库为空时 carousel_next 自行返回。
        ── 看板（移植自 HanInk）：若已配置看板模式，则改为调度看板渲染显示，
-       不再轮播；DM_NONE（纯传图，默认）保持原轮播/传图行为不变。 */
+       不再轮播/模板；DM_NONE（纯传图，默认）保持原轮播/传图行为不变。 */
     if (settings_get()->dm_mode != SETT_DM_NONE) {
         s_dm_user_wake = (s_wake_src != WAKE_SRC_TIMER);  /* 按键/上电 = 主动唤醒 */
         ESP_LOGI(TAG, "dm mode active (%u): schedule show (user_wake=%d)",
                  (unsigned)settings_get()->dm_mode, (int)s_dm_user_wake);
         ui_post(UI_EV_DM_SHOW);
     } else if (s_wake_src == WAKE_SRC_TIMER && settings_get()->wake_show) {
-        ESP_LOGI(TAG, "timer wake: auto carousel next");
-        ui_post(UI_EV_CAROUSEL_NEXT);
+        if (screen_auto_enabled()) {
+            ESP_LOGI(TAG, "timer wake: auto screen template");
+        } else {
+            ESP_LOGI(TAG, "timer wake: auto carousel next");
+            ui_post(UI_EV_CAROUSEL_NEXT);
+        }
+    }
+
+    /* 自动刷新：等 WiFi 就绪后对时、取天气、渲染、整帧刷新。
+       R1.4.3-17：**按键唤醒不重绘** —— 用户只是看一眼屏，水墨屏本来就留着上一帧；
+       按键唤醒时 WiFi 还没连上，重绘只会把天气刷成「等待更新」，观感更差。
+       定时唤醒（自动刷新） / 上电复位照旧渲染。
+       看板模式不走 screen 模板：dm 渲染链自带对时/取数（s_dm_user_wake 控制离线降级）。 */
+    if (settings_get()->dm_mode == SETT_DM_NONE) {
+        if (s_wake_src != WAKE_SRC_BUTTON) {
+            screen_boot();
+        } else {
+            ESP_LOGI(TAG, "button wake: keep last frame, skip auto render");
+        }
     }
 
     ota_web_confirm();

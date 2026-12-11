@@ -35,13 +35,30 @@ void power_activity(void);
 
 /* 本次是否为定时器唤醒（决定是否套用短窗口）。 */
 void power_set_auto_wake(bool v);
-bool power_auto_wake(void);
+
+/* R1.4.3-15：定时唤醒的自动任务（看板重绘 / 轮播切图）完成后调用——
+   把空闲计时直接拨到超时，idle_monitor 下一秒就回睡，不再干等 3 分钟窗口。
+   内部自检 s_auto_wake：按键/上电唤醒下是空操作。期间任何 HTTP/按键活动
+   调 power_activity() 会重置计时，用户在线时不会被踢去睡觉。 */
+void power_auto_work_done(void);
+
+/* R1.4.3-17：按键唤醒不刷新也不重置节奏 —— 记下「原定下次刷新的剩余档期」，
+   回睡时按它挂定时器（跨深睡用 RTC 时刻记，见 power.c）。 */
+void power_keep_auto_schedule(void);
+
+/* 节奏 / 唤醒间隔被重新设置：旧档期作废。 */
+void power_schedule_reset(void);
 
 /* 当前唤醒原因位图（esp_sleep_get_wakeup_causes()）。 */
 uint32_t power_wakeup_causes(void);
 
 /* 空闲是否已超时，应进入深睡。 */
 bool power_should_sleep(void);
+
+/* 长阻塞操作（整屏刷新 / 清残影）期间把自己钉住：计数 >0 时空闲超时一律不触发。
+   必须成对调用，且每条返回路径都要 end()。 */
+void power_busy_begin(void);
+void power_busy_end(void);
 
 /* 设唤醒源并进入深睡（不返回）。 */
 void power_enter_deep_sleep(void);
@@ -62,10 +79,10 @@ int power_battery_mv(void);
  * 判据：
  *   冷启动 —— 只认按键：电池到 VSYS 的唯一路径是「按住按键」，USB 上电没人按键
  *             ⇒ 按键已松即判 USB，不自锁。不读电压（不猜板型，未配置时也安全）。
- *   运行中 —— 仅自锁态每 200 ms 采一次，连续 3 次 > 4500 mV 即释放自锁。
- *             USB 开机本就不自锁，不采样。
- *   新排线 —— gpio_preset = 排线 且 line_ver = NEW 时轮询整段跳过：CH213K 已做
- *             反向阻断，而其 ADC 接 VSYS，插线会读到 5 V，轮询反而会误断电池。
+ *   运行中 —— ★ 2026-11-17：只有 FPC 老排线（gpio_preset=排线 且 line_ver=OLD）
+ *             才在自锁态每 200 ms 采一次，连续 3 次 > 4500 mV 即释放自锁；
+ *             其余硬件连定时器都不建（默认档无自锁电路、整合板硬件侧已处理、
+ *             新排线 CH213K 已反向阻断且 ADC 接 VSYS，轮询反而会误断电池）。
  *   复位   —— RTC_DATA_ATTR 记自锁意图，区分冷启动 / 深睡唤醒 / 软复位-WDT-OTA。
  */
 
@@ -85,6 +102,11 @@ bool power_lock_boot(void);
 
 /* 释放自锁（切断电池通路，改由 USB 供电）。可重入。 */
 void power_lock_release(void);
+
+/* ★ 2026-11-17：软重启（替代 esp_restart）。
+   系统复位会把自锁脚输出清零 → 电池供电当场失电。改用「hold 自锁 + 深睡 +
+   定时唤醒」复位，自锁电平由 LP 域跨复位保持。所有主动重启都必须走这里。 */
+void power_restart(void);
 
 /* 当前是否处于自锁（电池供电）状态。 */
 bool power_self_locked(void);

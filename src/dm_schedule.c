@@ -35,15 +35,17 @@ static const char *TAG = "dm_sched";
 
 /* ── 渲染缓冲（device_modes.cpp 使用）── */
 
-/* 借用常驻 s_fb（持锁）——堆剩余 ~55KB < 一帧 106KB，独立帧必然 OOM。
-   调用方渲染完必须经 dm_render_commit 提交（解锁）。 */
+/* 按需分配整帧渲染缓冲（上游 R1.4 流式架构腾出了堆，一帧 ~106KB 可容）。
+   调用方渲染完必须经 dm_render_commit 提交（内部走 blob 通道并释放缓冲）。 */
 uint8_t *dm_frame_ram2bpp(void)
 {
     return frame_acquire_sfb();
 }
 
-/* buf 即常驻 s_fb（cal_gfx 逻辑正向绘制）。原地 180° 旋转成 epd
-   契约（行自下而上 + 行内镜像）后显示并解锁；不 free（s_fb 常驻）。 */
+/* buf 为 dm_frame_ram2bpp 分配的渲染缓冲（cal_gfx 逻辑正向绘制）。
+   原地 180° 旋转成 epd 契约（行自下而上 + 行内镜像）后经 blob 通道
+   提交显示；frame_commit_show 成功后自动释放缓冲（失败时由调度降级，
+   缓冲同样在 commit_show 内释放）。 */
 void dm_render_commit(const uint8_t *buf, int w, int h)
 {
     if (!buf) return;
@@ -61,11 +63,9 @@ static bool sta_connect_blocking(void) {
     return netif_sta_connected();
 }
 
-/* ── AP 配网界面（简单文字版，直接画进常驻帧缓冲）──
-   堆诊断：s_fb（显示帧缓冲，A0=105984B）常驻后，ESP32 无 PSRAM 的堆
-   只剩 ~55KB，任何「再 malloc 一帧」的路径（整屏图/独立 2bpp 缓冲）都会
-   OOM 黑屏。因此这里借用 frame_acquire_sfb() 直接在常驻缓冲上绘制，
-   零额外堆分配。 */
+/* ── AP 配网界面（简单文字版，直接画进渲染缓冲）──
+   借用 frame_acquire_sfb() 的按需缓冲直接绘制，走统一提交路径，
+   不引入额外的 2bpp 解压缓冲（堆紧张时避免 OOM）。 */
 
 void dm_show_setup_screen(void)
 {

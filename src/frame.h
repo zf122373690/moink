@@ -33,12 +33,10 @@ extern "C" {
 #define FRAME_FMT_VERSION 1          /* 基础格式（768x552 载荷） */
 #define FRAME_FMT_VERSION_NATIVE 2   /* A1 原生 800x600 载荷 */
 
-/* 尽早抢下帧缓冲（R1.3.5 修 OOM）：启动过程会把 DRAM 大块切碎，
-   到 frame_init() 时最大连续块可能已小于 120 KB。必须在 app_main 最前面调用。
-   可重复调用，已分配则直接返回。 */
+/* 打开 flash 落点（scratch 分区）。幂等；没有该分区只打日志，不影响其它功能。 */
 void frame_prealloc(void);
 
-/* 分配帧缓冲并创建同步量。 */
+/* 创建同步量。 */
 void frame_init(void);
 
 /* 阻塞等待一帧就绪（由上传处理器触发）。 */
@@ -50,6 +48,9 @@ int frame_display_now(void);
 /* R1.0.8：残影清理（持帧锁，与传图/显示互斥）。成功返回 0。 */
 int frame_clear_cycles(int cycles);
 
+/* 正在刷屏（整屏刷新进行中）。给页面轮询收尾用，不做任何阻塞。 */
+bool frame_displaying(void);
+
 /* POST /api/frame 处理器：收头 -> 校验 -> 流式收载荷并算 CRC -> 触发显示。
    R1.3.0 轮播 query：
      save=1            存槽并显示
@@ -57,18 +58,60 @@ int frame_clear_cycles(int cycles);
      无 save           只显示不存（原行为） */
 esp_err_t frame_upload_handler(httpd_req_t *req);
 
+/* R1.4.2：局部黑白快刷的驱动自检（只在 A1 有效）。每次调用反相，
+   返回 0 成功 / -1 不支持或失败 / -2 帧锁被占。仅调试用，不进业务链路。 */
+int frame_partial_selftest(void);
+
+/* R1.4.2：调整局部刷驱动帧数（12~48，默认 18）。只影响下一次局部刷，用于试黑白纯度。 */
+int frame_partial_set_frames(int frames);
+
+/* R1.4.2：自检图案预旋转 0..3（顺时针 90°×N），用于确定面板侧的实际旋转。 */
+int frame_partial_set_rot(int rot);
+
 /* R1.3.0 轮播：读 store 槽 slot（头+载荷）-> 校验几何 -> 整屏显示。
-   与传图/残影清理共用帧缓冲锁。成功返回 0，空/坏槽或几何不符返回非 0。 */
+   与传图/残影清理共用帧锁。成功返回 0，空/坏槽或几何不符返回非 0。 */
 int frame_display_slot(int slot);
 
-/* ── 看板（移植自 HanInk）：借用常驻帧缓冲直接绘制并显示 ── */
-/* 取锁借用常驻帧缓冲（5s 超时），成功后返回 s_fb；用完调 frame_release_sfb 释放。 */
+/* ---------------- R1.4.0：流式帧落点（替代 120 KB 静态缓冲） ----------------
+ *
+ * 帧不再驻留 RAM：上传/远程下载都「边收边写」flash 里的 scratch 分区，
+ * 显示时用 esp_partition_mmap() 把同一块 flash 映射进地址空间，直接把只读
+ * 指针交给驱动 —— epd_write_frame_2bpp() 本来就是逐行读 src，零改动。
+ *
+ * 用法固定（三个终点互斥，全部负责解锁）：
+ *   if (frame_blob_begin(total) != 0) return -1;  // 擦 scratch（按需长度）+ 取锁
+ *   while (...) frame_blob_append(d, n);         // 任意次
+ *   ...任意失败分支都调 frame_blob_abort()...
+ *   return frame_blob_commit_display(w, h);      // flush + 刷屏 + 解锁
+ *
+ * ★ 上传路径另外还要在解锁前自己 flush（frame_upload_handler 内部已处理）。
+ * ★ 锁被占（有别的刷屏在跑）时 begin 返回 -1，调用方应直接放弃。
+ *
+ * total = 本次要写入的字节数。只擦「total 向上取整到 4 KB」那一段，不再整片
+ * 擦 128 KB —— 擦除期间 cache 关闭、flash 不可访问，整片擦约 1.5 s，
+ * 连续推图时第二张会在这 1.5 s 里拿不到锁。传 0 或超界按整片处理（兜底）。
+ */
+int  frame_blob_begin(size_t total);
+int  frame_blob_append(const void *d, int n);
+int  frame_blob_commit_display(uint16_t w, uint16_t h);
+void frame_blob_abort(void);
+uint32_t frame_blob_bytes(void);
+
+/* 把 scratch 内容（头+载荷）映射成只读指针，供远程 PUT 直接发送。
+   成功返回基址（含 16 B 帧头），失败 NULL。调用方用完必须 frame_blob_unmap()。 */
+const uint8_t *frame_blob_map(void);
+void frame_blob_unmap(void);
+
+/* ── 看板（移植自 HanInk）：按需分配渲染缓冲直接绘制并显示 ──
+ * 流式架构下无常驻帧缓冲：acquire 按需 malloc（约 106 KB），渲染期间
+ * 不持帧锁；commit 经 blob 通道显示（成功后深睡）并自动释放缓冲。
+ * 只画不提交时用 release_sfb 手动释放。 */
 uint8_t *frame_acquire_sfb(void);
-/* 释放 frame_acquire_sfb 取得的锁。 */
+/* 释放 frame_acquire_sfb 取得的缓冲。 */
 void     frame_release_sfb(void);
 /* 原地 180° 旋转（行互换 + 行内 4 个 2bit 组倒序）。 */
 void     frame_rotate_180(const uint8_t *buf, uint16_t w, uint16_t h);
-/* 用传入的 w,h 直接整屏刷新（不触发深睡，深睡由调用方负责）。成功返回 0。 */
+/* 用传入的 w,h 直接整屏刷新。成功返回 0。 */
 int      frame_commit_show(uint16_t w, uint16_t h);
 
 #ifdef __cplusplus
